@@ -1,0 +1,4864 @@
+//DESCRIPTION Lossless import of Chrome profiles, windows, tab groups, tabs with navigation history, bookmarks and history
+//DEPS anyhow:1 base64:0.23 hex:0.4 sha2:0.11 serde_json:1 chrono:0.4 rusty-leveldb:4
+//DEPS rusqlite:0.43:bundled serde:1:derive clap:4:derive
+
+//! ownurls: lossless import of Chrome profiles, windows, tab groups, tabs (with back/forward
+//! history), recently closed entries, saved tab groups, bookmarks and history.
+//! Single-file script run with rbang: `rbang ownurls.rs import`.
+
+const VERSION: &str = "0.1.0";
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+
+
+/// Lossless import of Chrome profiles, windows, tab groups, tabs (with back/forward history),
+/// recently closed entries, saved tab groups, bookmarks and history.
+#[derive(Parser)]
+#[command(name = "ownurls", version = VERSION, about)]
+struct Cli {
+    /// Chrome user-data directory (default: the OS standard location).
+    #[arg(long, global = true)]
+    chrome_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Archive raw files and write structured JSON into a new timestamped snapshot directory.
+    Import {
+        /// Root directory for snapshots.
+        #[arg(long, default_value = "snapshots")]
+        out: PathBuf,
+        /// Only these profiles (directory like "Profile 10" or display name). Repeatable.
+        #[arg(long = "profile")]
+        profiles: Vec<String>,
+        /// Import into this space (sources/chrome/<stamp>) and index it; overrides --out.
+        #[arg(long)]
+        space: Option<PathBuf>,
+    },
+    /// Copy Session Buddy backups (nxs.json) into a space verbatim and index them; duplicates are skipped.
+    ImportSessionBuddy {
+        #[arg(long)]
+        space: PathBuf,
+        files: Vec<PathBuf>,
+    },
+    /// Manage a space.
+    Space {
+        #[command(subcommand)]
+        action: SpaceCommand,
+    },
+    /// Serve the space's search and timeline UI on http://127.0.0.1:<port>/.
+    Serve {
+        #[arg(long)]
+        space: PathBuf,
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+    },
+    /// Write the "ownurls focus" Chrome extension (load unpacked once per profile) so 🎯 can focus open tabs.
+    ChromeExtension { dir: PathBuf },
+    /// List profiles found in Local State and on disk.
+    Profiles,
+    /// Decode one Session_* or Tabs_* file to JSON on stdout.
+    Decode { file: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum SpaceCommand {
+    /// Create an empty space folder.
+    Create {
+        dir: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Show counts of sources, moments and items.
+    Stats { dir: PathBuf },
+    /// Rebuild index.sqlite from sources/ (the index is derived; sources are the truth).
+    Reindex { dir: PathBuf },
+    /// Share storage between byte-identical source files (hard links); content is not changed.
+    Gc { dir: PathBuf },
+    /// Check whether original Session Buddy files are fully held by the space (safe to delete).
+    Verify { dir: PathBuf, files: Vec<PathBuf> },
+}
+
+fn user_data(cli: &Cli) -> Result<PathBuf> {
+    cli.chrome_dir.clone().or_else(default_chrome_user_data).context("cannot determine Chrome user-data directory; pass --chrome-dir")
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match &cli.command {
+        Command::ImportSessionBuddy { space, files } => {
+            let sp = space::Space::open(space)?;
+            for f in files {
+                let (id, added, stats) = sp.add_session_buddy(f)?;
+                println!("{} {id} {stats}", if added { "added  " } else { "skipped (identical copy already in space)" });
+            }
+            println!("{:?}", sp.stats()?);
+        }
+        Command::Space { action } => match action {
+            SpaceCommand::Create { dir, name } => {
+                space::Space::create(dir, name.as_deref())?;
+                println!("created space {}", dir.display());
+            }
+            SpaceCommand::Stats { dir } => println!("{:?}", space::Space::open(dir)?.stats()?),
+            SpaceCommand::Reindex { dir } => println!("{:?}", space::Space::open(dir)?.reindex()?),
+            SpaceCommand::Gc { dir } => println!("{}", space::gc(&space::Space::open(dir)?)?),
+            SpaceCommand::Verify { dir, files } => {
+                let sp = space::Space::open(dir)?;
+                let mut all_safe = true;
+                for f in files {
+                    let v = sp.verify_session_buddy(f)?;
+                    let safe = v["safe_to_delete"] == true;
+                    all_safe &= safe;
+                    println!(
+                        "{} {}  collections={} snapshots={} tabs={} identical_copy={} missing={}",
+                        if safe { "SAFE TO DELETE" } else { "KEEP          " },
+                        f.display(),
+                        v["collections"],
+                        v["snapshots"],
+                        v["tabs"],
+                        v["archived_copy"]["identical"],
+                        v["content_missing"].as_array().map_or(0, |a| a.len())
+                    );
+                }
+                if !all_safe {
+                    std::process::exit(3);
+                }
+            }
+        },
+        Command::Serve { space, port } => server::serve(space, *port)?,
+        Command::ChromeExtension { dir } => {
+            extension::write(dir)?;
+            println!("wrote {}; load it in chrome://extensions (Developer mode -> Load unpacked) in each profile", dir.display());
+        }
+        Command::Import { out, profiles, space } => {
+            let sp = space.as_ref().map(|s| space::Space::open(s)).transpose()?;
+            let opts = importer::ImportOptions {
+                user_data: user_data(&cli)?,
+                out_root: sp.as_ref().map(|s| s.chrome_root()).unwrap_or(out.clone()),
+                only_profiles: profiles.clone(),
+                keep_page_state: true,
+            };
+            let snap = importer::run(&opts)?;
+            let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(snap.join("manifest.json"))?)?;
+            for p in manifest["profiles"].as_array().into_iter().flatten() {
+                let s = &p["summary"];
+                println!(
+                    "{:<12} {:<22} open_tabs={} sessions={} closed_files={} bookmarks={} saved_groups={} history_urls={} warnings={} errors={}",
+                    p["profile"]["dir"].as_str().unwrap_or(""),
+                    p["profile"]["name"].as_str().unwrap_or(""),
+                    s["open_tabs"],
+                    s["sessions"].as_array().map_or(0, |a| a.len()),
+                    s["recently_closed"].as_array().map_or(0, |a| a.len()),
+                    s["bookmarks"]["urls"],
+                    s["saved_tab_groups"]["groups"],
+                    s["history"]["urls"],
+                    p["warnings"].as_array().map_or(0, |a| a.len()),
+                    p["errors"].as_array().map_or(0, |a| a.len()),
+                );
+            }
+            println!("snapshot: {}", snap.display());
+            if let Some(sp) = sp {
+                println!("indexed: {} -> {:?}", sp.add_chrome(&snap)?, sp.stats()?);
+            }
+        }
+        Command::Profiles => {
+            let ud = user_data(&cli)?;
+            let ls = std::fs::read(ud.join("Local State")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            for p in profiles::discover(&ud, ls.as_ref()) {
+                println!(
+                    "{:<14} {:<24} {:<36} on_disk={} in_local_state={}",
+                    p.dir,
+                    p.name.unwrap_or_default(),
+                    p.user_name.unwrap_or_default(),
+                    p.exists_on_disk,
+                    p.listed_in_local_state
+                );
+            }
+        }
+        Command::Decode { file } => {
+            let bytes = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
+            let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let label = file.to_string_lossy();
+            let json = if name.starts_with("Tabs_") || name.contains("Tabs") {
+                serde_json::to_string_pretty(&tab_restore::decode(&label, &bytes, true)?)?
+            } else {
+                serde_json::to_string_pretty(&session::decode(&label, &bytes, true)?)?
+            };
+            println!("{json}");
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run(Cli::parse()) {
+        eprintln!("ownurls: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+use std::path::PathBuf;
+
+/// Default Chrome user-data directory for the current OS.
+pub fn default_chrome_user_data() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Google/Chrome/User Data"))
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/Google/Chrome"))
+    } else {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/google-chrome"))
+    }
+}
+
+pub mod time {
+//! Chrome timestamps: microseconds since 1601-01-01 UTC ("WebKit"/Windows epoch).
+
+use chrono::{DateTime, Utc};
+
+/// Microseconds between 1601-01-01 and 1970-01-01.
+pub const WEBKIT_UNIX_DELTA_MICROS: i64 = 11_644_473_600_000_000;
+
+/// Convert a Chrome internal time value to RFC3339 (UTC). Zero/negative/out-of-range -> None.
+pub fn webkit_micros_to_iso(value: i64) -> Option<String> {
+    if value <= 0 {
+        return None;
+    }
+    let unix_micros = value.checked_sub(WEBKIT_UNIX_DELTA_MICROS)?;
+    DateTime::<Utc>::from_timestamp_micros(unix_micros)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+}
+
+/// Same as [`webkit_micros_to_iso`] but for the decimal-string form used in `Bookmarks`.
+pub fn webkit_str_to_iso(value: &str) -> Option<String> {
+    value.parse::<i64>().ok().and_then(webkit_micros_to_iso)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_known_value() {
+        // 13408803687298281 was observed in a real session file.
+        assert_eq!(
+            webkit_micros_to_iso(13_408_803_687_298_281).unwrap(),
+            "2025-11-28T11:41:27.298281Z"
+        );
+    }
+
+    #[test]
+    fn unix_epoch_and_zero() {
+        assert_eq!(
+            webkit_micros_to_iso(WEBKIT_UNIX_DELTA_MICROS).unwrap(),
+            "1970-01-01T00:00:00.000000Z"
+        );
+        assert_eq!(webkit_micros_to_iso(0), None);
+        assert_eq!(webkit_str_to_iso("0"), None);
+        assert_eq!(webkit_str_to_iso("x"), None);
+    }
+}
+}
+
+pub mod pickle {
+//! Reader for Chromium `base::Pickle` payloads (little endian, 4-byte aligned).
+
+use anyhow::{Result, bail};
+
+pub struct PickleReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PickleReader<'a> {
+    /// `bytes` is a full pickle: a u32 payload-size header followed by the payload.
+    pub fn new(bytes: &'a [u8]) -> Result<Self> {
+        if bytes.len() < 4 {
+            bail!("pickle shorter than header");
+        }
+        let declared = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        let available = bytes.len() - 4;
+        let end = 4 + declared.min(available);
+        Ok(Self { data: &bytes[4..end], pos: 0 })
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.data.len() - self.pos
+    }
+
+    pub fn rest(&self) -> &'a [u8] {
+        &self.data[self.pos..]
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if self.remaining() < n {
+            bail!("pickle underflow: need {n}, have {}", self.remaining());
+        }
+        let slice = &self.data[self.pos..self.pos + n];
+        // Every pickle item is padded to a 4-byte boundary.
+        self.pos = (self.pos + n + 3) & !3;
+        self.pos = self.pos.min(self.data.len());
+        Ok(slice)
+    }
+
+    pub fn read_i32(&mut self) -> Result<i32> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    pub fn read_u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    pub fn read_i64(&mut self) -> Result<i64> {
+        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    pub fn read_u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    pub fn read_bool(&mut self) -> Result<bool> {
+        Ok(self.read_i32()? != 0)
+    }
+
+    pub fn read_bytes(&mut self) -> Result<&'a [u8]> {
+        let len = self.read_i32()?;
+        if len < 0 {
+            bail!("negative byte length {len}");
+        }
+        self.take(len as usize)
+    }
+
+    /// UTF-8 string (Chrome `std::string`); invalid UTF-8 is replaced, callers that must keep bytes use `read_bytes`.
+    pub fn read_string(&mut self) -> Result<String> {
+        Ok(String::from_utf8_lossy(self.read_bytes()?).into_owned())
+    }
+
+    /// UTF-16 string (`std::u16string`): length counts UTF-16 code units.
+    pub fn read_string16(&mut self) -> Result<String> {
+        let len = self.read_i32()?;
+        if len < 0 {
+            bail!("negative string16 length {len}");
+        }
+        let raw = self.take(len as usize * 2)?;
+        let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        Ok(String::from_utf16_lossy(&units))
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// Minimal pickle writer for tests.
+    #[derive(Default)]
+    pub struct PickleWriter(pub Vec<u8>);
+
+    impl PickleWriter {
+        fn pad(&mut self) {
+            while self.0.len() % 4 != 0 {
+                self.0.push(0);
+            }
+        }
+        pub fn i32(mut self, v: i32) -> Self {
+            self.0.extend(v.to_le_bytes());
+            self
+        }
+        pub fn u32(mut self, v: u32) -> Self {
+            self.0.extend(v.to_le_bytes());
+            self
+        }
+        pub fn i64(mut self, v: i64) -> Self {
+            self.0.extend(v.to_le_bytes());
+            self
+        }
+        pub fn u64(mut self, v: u64) -> Self {
+            self.0.extend(v.to_le_bytes());
+            self
+        }
+        pub fn str(mut self, s: &str) -> Self {
+            self.0.extend((s.len() as i32).to_le_bytes());
+            self.0.extend(s.as_bytes());
+            self.pad();
+            self
+        }
+        pub fn str16(mut self, s: &str) -> Self {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            self.0.extend((units.len() as i32).to_le_bytes());
+            for u in units {
+                self.0.extend(u.to_le_bytes());
+            }
+            self.pad();
+            self
+        }
+        pub fn finish(self) -> Vec<u8> {
+            let mut out = (self.0.len() as u32).to_le_bytes().to_vec();
+            out.extend(self.0);
+            out
+        }
+    }
+
+    #[test]
+    fn reads_mixed_values_with_padding() {
+        let bytes = PickleWriter::default()
+            .i32(7)
+            .str("abc")
+            .str16("héllo")
+            .i64(-5)
+            .u64(u64::MAX)
+            .finish();
+        let mut r = PickleReader::new(&bytes).unwrap();
+        assert_eq!(r.read_i32().unwrap(), 7);
+        assert_eq!(r.read_string().unwrap(), "abc");
+        assert_eq!(r.read_string16().unwrap(), "héllo");
+        assert_eq!(r.read_i64().unwrap(), -5);
+        assert_eq!(r.read_u64().unwrap(), u64::MAX);
+        assert_eq!(r.remaining(), 0);
+        assert!(r.read_i32().is_err());
+    }
+}
+}
+
+pub mod snss {
+//! SNSS container used by Chrome `Sessions/Session_*` and `Sessions/Tabs_*` files.
+//!
+//! Layout: "SNSS" magic, i32 version, then records `u16 size | u8 command id | payload[size-1]`.
+
+use anyhow::{Result, bail};
+use base64::Engine;
+use serde::Serialize;
+
+pub const MAGIC: &[u8; 4] = b"SNSS";
+/// Version 3 terminates the initial snapshot with this command id.
+pub const INITIAL_STATE_MARKER: u8 = 255;
+
+#[derive(Debug, Clone)]
+pub struct Record {
+    pub index: usize,
+    pub offset: usize,
+    pub id: u8,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub struct SnssFile {
+    pub version: i32,
+    pub records: Vec<Record>,
+    /// Bytes at the end that did not form a complete record (e.g. file being written).
+    pub trailing_bytes: usize,
+}
+
+pub fn parse(bytes: &[u8]) -> Result<SnssFile> {
+    if bytes.len() < 8 || &bytes[0..4] != MAGIC {
+        bail!("not an SNSS file");
+    }
+    let version = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if version == 2 || version == 4 {
+        bail!("encrypted SNSS (version {version}) is not supported; raw copy is preserved");
+    }
+    let mut records = Vec::new();
+    let mut pos = 8;
+    while pos + 2 <= bytes.len() {
+        let size = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if size == 0 || pos + 2 + size > bytes.len() {
+            break;
+        }
+        let id = bytes[pos + 2];
+        let payload = bytes[pos + 3..pos + 2 + size].to_vec();
+        records.push(Record { index: records.len(), offset: pos, id, payload });
+        pos += 2 + size;
+    }
+    Ok(SnssFile { version, records, trailing_bytes: bytes.len() - pos })
+}
+
+/// A command kept verbatim because it is unknown or failed to decode.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct RawCommand {
+    pub index: usize,
+    pub offset: usize,
+    pub id: u8,
+    pub payload_b64: String,
+    /// Printable URLs found inside the payload, so unknown records stay searchable.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub urls_found: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl RawCommand {
+    pub fn from_record(r: &Record, error: Option<String>) -> Self {
+        Self {
+            index: r.index,
+            offset: r.offset,
+            id: r.id,
+            payload_b64: base64::engine::general_purpose::STANDARD.encode(&r.payload),
+            urls_found: find_urls(&r.payload),
+            error,
+        }
+    }
+}
+
+/// Extract ASCII runs that look like URLs.
+pub fn find_urls(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, &b) in bytes.iter().chain(std::iter::once(&0u8)).enumerate() {
+        let printable = (0x21..0x7f).contains(&b);
+        match (printable, start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                let run = &bytes[s..i];
+                if let Some(p) = find_scheme(run) {
+                    out.push(String::from_utf8_lossy(&run[p..]).into_owned());
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn find_scheme(run: &[u8]) -> Option<usize> {
+    let s = std::str::from_utf8(run).ok()?;
+    ["https://", "http://", "chrome://", "chrome-extension://", "file://", "about:"]
+        .iter()
+        .filter_map(|p| s.find(p))
+        .min()
+}
+
+/// Fixed-layout (non-pickle) payload helpers.
+pub fn le_i32(p: &[u8], at: usize) -> Result<i32> {
+    p.get(at..at + 4)
+        .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| anyhow::anyhow!("payload too short for i32 at {at}"))
+}
+
+pub fn le_i64(p: &[u8], at: usize) -> Result<i64> {
+    p.get(at..at + 8)
+        .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| anyhow::anyhow!("payload too short for i64 at {at}"))
+}
+
+pub fn le_u64(p: &[u8], at: usize) -> Result<u64> {
+    p.get(at..at + 8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| anyhow::anyhow!("payload too short for u64 at {at}"))
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn build(records: &[(u8, Vec<u8>)]) -> Vec<u8> {
+        let mut out = b"SNSS".to_vec();
+        out.extend(3i32.to_le_bytes());
+        for (id, payload) in records {
+            out.extend(((payload.len() + 1) as u16).to_le_bytes());
+            out.push(*id);
+            out.extend(payload);
+        }
+        out
+    }
+
+    #[test]
+    fn parses_records_and_reports_truncation() {
+        let mut bytes = build(&[(6, vec![1, 2, 3]), (255, vec![])]);
+        bytes.extend([9, 0, 1]); // truncated record
+        let f = parse(&bytes).unwrap();
+        assert_eq!(f.version, 3);
+        assert_eq!(f.records.len(), 2);
+        assert_eq!(f.records[0].id, 6);
+        assert_eq!(f.records[0].payload, vec![1, 2, 3]);
+        assert_eq!(f.records[1].id, 255);
+        assert_eq!(f.trailing_bytes, 3);
+    }
+
+    #[test]
+    fn rejects_non_snss() {
+        assert!(parse(b"XXXX\x03\0\0\0").is_err());
+    }
+
+    #[test]
+    fn finds_urls_in_binary() {
+        let mut b = vec![0u8, 5, 0];
+        b.extend(b"xxhttps://example.com/a?b=1");
+        b.push(0);
+        b.extend(b"chrome://settings");
+        assert_eq!(find_urls(&b), vec!["https://example.com/a?b=1", "chrome://settings"]);
+    }
+}
+}
+
+pub mod navigation {
+//! `sessions::SerializedNavigationEntry` as written by `WriteToPickle`.
+
+use crate::pickle::PickleReader;
+use crate::time::webkit_micros_to_iso;
+use anyhow::Result;
+use base64::Engine;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Navigation {
+    /// Position in the tab's back/forward list.
+    pub index: i32,
+    pub url: String,
+    pub title: String,
+    pub timestamp: Option<String>,
+    pub timestamp_raw: Option<i64>,
+    /// Core transition type (link, typed, reload, ...), qualifiers stripped.
+    pub transition: Option<String>,
+    pub transition_raw: Option<u32>,
+    pub has_post_data: Option<bool>,
+    pub referrer_url: Option<String>,
+    pub referrer_policy: Option<i32>,
+    pub original_request_url: Option<String>,
+    pub is_overriding_user_agent: Option<bool>,
+    pub http_status_code: Option<i32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extended_info: Vec<(String, String)>,
+    pub task_id: Option<i64>,
+    pub parent_task_id: Option<i64>,
+    pub root_task_id: Option<i64>,
+    /// Size of the opaque page state (form data, scroll position, ...). Bytes are in the raw archive.
+    pub page_state_len: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_state_b64: Option<String>,
+    /// Bytes after the fields this decoder knows (newer Chrome versions); kept for lossless re-decoding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown_tail_b64: Option<String>,
+    /// Which session record produced this entry.
+    pub record_index: usize,
+}
+
+const TRANSITIONS: [&str; 11] = [
+    "link",
+    "typed",
+    "auto_bookmark",
+    "auto_subframe",
+    "manual_subframe",
+    "generated",
+    "auto_toplevel",
+    "form_submit",
+    "reload",
+    "keyword",
+    "keyword_generated",
+];
+
+pub fn transition_name(raw: u32) -> String {
+    let core = (raw & 0xff) as usize;
+    let mut name = TRANSITIONS.get(core).map(|s| s.to_string()).unwrap_or(format!("core_{core}"));
+    let quals = [
+        (0x0080_0000, "blocked"),
+        (0x0100_0000, "forward_back"),
+        (0x0200_0000, "from_address_bar"),
+        (0x0400_0000, "home_page"),
+        (0x0800_0000, "from_api"),
+        (0x1000_0000, "chain_start"),
+        (0x2000_0000, "chain_end"),
+        (0x4000_0000, "client_redirect"),
+        (0x8000_0000, "server_redirect"),
+    ];
+    for (bit, q) in quals {
+        if raw & bit != 0 {
+            name.push('|');
+            name.push_str(q);
+        }
+    }
+    name
+}
+
+/// Decode a navigation after the leading tab id has been consumed.
+/// Required fields are index/url/title; everything after is optional so older and newer
+/// Chrome versions decode as far as their data goes.
+pub fn read_navigation(r: &mut PickleReader, record_index: usize, keep_page_state: bool) -> Result<Navigation> {
+    let mut n = Navigation {
+        index: r.read_i32()?,
+        url: r.read_string()?,
+        title: r.read_string16()?,
+        record_index,
+        ..Default::default()
+    };
+    // Optional section: stop silently at the end of data.
+    let _ = (|| -> Result<()> {
+        let state = r.read_bytes()?;
+        n.page_state_len = state.len();
+        if keep_page_state && !state.is_empty() {
+            n.page_state_b64 = Some(base64::engine::general_purpose::STANDARD.encode(state));
+        }
+        let t = r.read_u32()?;
+        n.transition_raw = Some(t);
+        n.transition = Some(transition_name(t));
+        n.has_post_data = Some(r.read_i32()? & 1 != 0);
+        n.referrer_url = Some(r.read_string()?).filter(|s| !s.is_empty());
+        let _obsolete_policy = r.read_i32()?;
+        n.original_request_url = Some(r.read_string()?).filter(|s| !s.is_empty());
+        n.is_overriding_user_agent = Some(r.read_bool()?);
+        let ts = r.read_i64()?;
+        n.timestamp_raw = Some(ts);
+        n.timestamp = webkit_micros_to_iso(ts);
+        let _obsolete_search_terms = r.read_string16()?;
+        n.http_status_code = Some(r.read_i32()?);
+        n.referrer_policy = Some(r.read_i32()?);
+        let count = r.read_i32()?;
+        for _ in 0..count.max(0) {
+            let k = r.read_string()?;
+            let v = r.read_string()?;
+            n.extended_info.push((k, v));
+        }
+        n.task_id = Some(r.read_i64()?);
+        n.parent_task_id = Some(r.read_i64()?);
+        n.root_task_id = Some(r.read_i64()?);
+        let _obsolete_children = r.read_i32()?;
+        Ok(())
+    })();
+    if r.remaining() > 0 {
+        n.unknown_tail_b64 = Some(base64::engine::general_purpose::STANDARD.encode(r.rest()));
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::pickle::tests::PickleWriter;
+
+    pub fn nav_pickle(tab: i32, index: i32, url: &str, title: &str, ts: i64) -> Vec<u8> {
+        PickleWriter::default()
+            .i32(tab)
+            .i32(index)
+            .str(url)
+            .str16(title)
+            .str("STATE")
+            .u32(0x0100_0000 | 8)
+            .i32(0)
+            .str("https://ref/")
+            .i32(2)
+            .str("")
+            .i32(0)
+            .i64(ts)
+            .str16("")
+            .i32(200)
+            .i32(5)
+            .i32(1)
+            .str("k")
+            .str("v")
+            .i64(1)
+            .i64(2)
+            .i64(-1)
+            .i32(0)
+            .finish()
+    }
+
+    #[test]
+    fn decodes_full_entry() {
+        let bytes = nav_pickle(42, 3, "https://a/", "Tïtle", 13_408_803_687_298_281);
+        let mut r = PickleReader::new(&bytes).unwrap();
+        assert_eq!(r.read_i32().unwrap(), 42);
+        let n = read_navigation(&mut r, 9, true).unwrap();
+        assert_eq!(n.index, 3);
+        assert_eq!(n.url, "https://a/");
+        assert_eq!(n.title, "Tïtle");
+        assert_eq!(n.page_state_len, 5);
+        assert!(n.page_state_b64.is_some());
+        assert_eq!(n.transition.as_deref(), Some("reload|forward_back"));
+        assert_eq!(n.referrer_url.as_deref(), Some("https://ref/"));
+        assert_eq!(n.original_request_url, None);
+        assert_eq!(n.timestamp.as_deref(), Some("2025-11-28T11:41:27.298281Z"));
+        assert_eq!(n.http_status_code, Some(200));
+        assert_eq!(n.extended_info, vec![("k".into(), "v".into())]);
+        assert_eq!(n.root_task_id, Some(-1));
+        assert!(n.unknown_tail_b64.is_none());
+        assert_eq!(n.record_index, 9);
+    }
+
+    #[test]
+    fn truncated_entry_keeps_core_fields() {
+        let bytes = PickleWriter::default().i32(1).i32(0).str("https://x/").str16("x").finish();
+        let mut r = PickleReader::new(&bytes).unwrap();
+        r.read_i32().unwrap();
+        let n = read_navigation(&mut r, 0, false).unwrap();
+        assert_eq!(n.url, "https://x/");
+        assert_eq!(n.timestamp, None);
+    }
+}
+}
+
+pub mod session {
+//! Replay of `Sessions/Session_*` command logs into windows, tab groups, tabs and navigations.
+//!
+//! Chrome only keeps the *current* state when it replays a session. To avoid losing data we
+//! additionally keep: closed tabs/windows seen in the log, navigations overwritten by a later
+//! navigation at the same index (forward history replaced), and navigations removed by pruning.
+
+use crate::navigation::{Navigation, read_navigation};
+use crate::pickle::PickleReader;
+use crate::snss::{self, RawCommand, Record, le_i32, le_i64, le_u64};
+use crate::time::webkit_micros_to_iso;
+use anyhow::{Result, bail};
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+pub mod cmd {
+    pub const SET_TAB_WINDOW: u8 = 0;
+    pub const SET_TAB_INDEX_IN_WINDOW: u8 = 2;
+    pub const TAB_NAVIGATION_PATH_PRUNED_FROM_BACK: u8 = 5;
+    pub const UPDATE_TAB_NAVIGATION: u8 = 6;
+    pub const SET_SELECTED_NAVIGATION_INDEX: u8 = 7;
+    pub const SET_SELECTED_TAB_IN_INDEX: u8 = 8;
+    pub const SET_WINDOW_TYPE: u8 = 9;
+    pub const TAB_NAVIGATION_PATH_PRUNED_FROM_FRONT: u8 = 11;
+    pub const SET_PINNED_STATE: u8 = 12;
+    pub const SET_EXTENSION_APP_ID: u8 = 13;
+    pub const SET_WINDOW_BOUNDS3: u8 = 14;
+    pub const SET_WINDOW_APP_NAME: u8 = 15;
+    pub const TAB_CLOSED: u8 = 16;
+    pub const WINDOW_CLOSED: u8 = 17;
+    pub const SESSION_STORAGE_ASSOCIATED: u8 = 19;
+    pub const SET_ACTIVE_WINDOW: u8 = 20;
+    pub const LAST_ACTIVE_TIME: u8 = 21;
+    pub const SET_WINDOW_WORKSPACE2: u8 = 23;
+    pub const TAB_NAVIGATION_PATH_PRUNED: u8 = 24;
+    pub const SET_TAB_GROUP: u8 = 25;
+    pub const SET_TAB_GROUP_METADATA2: u8 = 27;
+    pub const SET_TAB_GUID: u8 = 28;
+    pub const SET_TAB_USER_AGENT_OVERRIDE2: u8 = 29;
+    pub const SET_TAB_DATA: u8 = 30;
+    pub const SET_WINDOW_USER_TITLE: u8 = 31;
+    pub const SET_WINDOW_VISIBLE_ON_ALL_WORKSPACES: u8 = 32;
+    pub const ADD_TAB_EXTRA_DATA: u8 = 33;
+    pub const ADD_WINDOW_EXTRA_DATA: u8 = 34;
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Tab {
+    pub id: i32,
+    pub window_id: Option<i32>,
+    pub index_in_window: Option<i32>,
+    pub pinned: bool,
+    /// Tab group token (hex) of the window's group this tab belongs to.
+    pub group: Option<String>,
+    pub current_navigation_index: Option<i32>,
+    pub last_active_time: Option<String>,
+    pub guid: Option<String>,
+    pub extension_app_id: Option<String>,
+    pub user_agent_override: Option<String>,
+    pub session_storage_id: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub data: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_data: BTreeMap<String, String>,
+    /// The back/forward list as Chrome would restore it, ordered by index.
+    pub navigations: Vec<Navigation>,
+    /// Entries replaced by a later navigation at the same index (lost forward history).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub superseded_navigations: Vec<Navigation>,
+    /// Entries Chrome dropped from the list by pruning commands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pruned_navigations: Vec<Navigation>,
+    pub closed_at: Option<String>,
+}
+
+impl Tab {
+    pub fn current_url(&self) -> Option<&str> {
+        let idx = self.current_navigation_index?;
+        self.navigations.iter().find(|n| n.index == idx).map(|n| n.url.as_str())
+    }
+
+    fn upsert_navigation(&mut self, nav: Navigation) {
+        match self.navigations.binary_search_by_key(&nav.index, |n| n.index) {
+            Ok(pos) => {
+                let old = std::mem::replace(&mut self.navigations[pos], nav);
+                // Rewriting an identical entry (title/state refresh) is not a lost history entry.
+                if old.url != self.navigations[pos].url || old.timestamp_raw != self.navigations[pos].timestamp_raw {
+                    self.superseded_navigations.push(old);
+                }
+            }
+            Err(pos) => self.navigations.insert(pos, nav),
+        }
+    }
+
+    /// Keep only the first `count` entries.
+    fn prune_from_back(&mut self, count: i32) {
+        let (keep, drop): (Vec<_>, Vec<_>) = self.navigations.drain(..).partition(|n| n.index < count);
+        self.navigations = keep;
+        self.pruned_navigations.extend(drop);
+    }
+
+    /// Remove `count` entries starting at `index`, shifting later entries down.
+    fn prune(&mut self, index: i32, count: i32) {
+        let mut keep = Vec::new();
+        for mut n in self.navigations.drain(..) {
+            if n.index >= index && n.index < index + count {
+                self.pruned_navigations.push(n);
+            } else {
+                if n.index >= index + count {
+                    n.index -= count;
+                }
+                keep.push(n);
+            }
+        }
+        self.navigations = keep;
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct TabGroup {
+    pub token: String,
+    pub title: Option<String>,
+    pub color: Option<u32>,
+    pub color_name: Option<String>,
+    /// Values after the color whose meaning varies by Chrome version (e.g. collapsed flag).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_ints: Vec<i32>,
+    /// GUID linking this open group to its Saved Tab Group entry, when present.
+    pub saved_guid: Option<String>,
+    pub tab_ids: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub show_state: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Window {
+    pub id: i32,
+    pub is_active: bool,
+    pub window_type: Option<i32>,
+    pub bounds: Option<Bounds>,
+    pub selected_tab_index: Option<i32>,
+    pub app_name: Option<String>,
+    pub user_title: Option<String>,
+    pub workspace: Option<String>,
+    pub visible_on_all_workspaces: Option<bool>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_data: BTreeMap<String, String>,
+    pub tab_groups: Vec<TabGroup>,
+    pub tabs: Vec<Tab>,
+    pub closed_at: Option<String>,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct SessionSnapshot {
+    pub source_file: String,
+    pub snss_version: i32,
+    pub record_count: usize,
+    /// Records before the 255 marker are Chrome's snapshot; later ones are the incremental log.
+    pub initial_state_marker_index: Option<usize>,
+    pub trailing_bytes: usize,
+    pub windows: Vec<Window>,
+    /// Tabs whose window is unknown (should be rare).
+    pub orphan_tabs: Vec<Tab>,
+    /// Windows closed during this session (their tabs included).
+    pub closed_windows: Vec<Window>,
+    /// Tabs closed during this session (individually).
+    pub closed_tabs: Vec<Tab>,
+    /// Group metadata never referenced by an open tab (e.g. group closed/saved).
+    pub unreferenced_tab_groups: Vec<TabGroup>,
+    pub unknown_commands: Vec<RawCommand>,
+    pub decode_errors: Vec<RawCommand>,
+    pub counts: Counts,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct Counts {
+    pub windows: usize,
+    pub tabs: usize,
+    pub navigations: usize,
+    pub tab_groups: usize,
+    pub closed_tabs: usize,
+    pub closed_windows: usize,
+}
+
+pub fn color_name(c: u32) -> String {
+    ["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"]
+        .get(c as usize)
+        .map(|s| s.to_string())
+        .unwrap_or(format!("color_{c}"))
+}
+
+pub fn token_hex(high: u64, low: u64) -> String {
+    format!("{high:016x}{low:016x}")
+}
+
+#[derive(Default)]
+struct State {
+    tabs: BTreeMap<i32, Tab>,
+    windows: BTreeMap<i32, Window>,
+    groups: BTreeMap<String, TabGroup>,
+    active_window: Option<i32>,
+    closed_tabs: Vec<Tab>,
+    closed_windows: Vec<Window>,
+}
+
+impl State {
+    fn tab(&mut self, id: i32) -> &mut Tab {
+        self.tabs.entry(id).or_insert_with(|| Tab { id, ..Default::default() })
+    }
+    fn window(&mut self, id: i32) -> &mut Window {
+        self.windows.entry(id).or_insert_with(|| Window { id, ..Default::default() })
+    }
+}
+
+fn pickle_int_string(p: &[u8]) -> Result<(i32, String)> {
+    let mut r = PickleReader::new(p)?;
+    Ok((r.read_i32()?, r.read_string()?))
+}
+
+fn apply(state: &mut State, rec: &Record, keep_page_state: bool) -> Result<bool> {
+    use cmd::*;
+    let p = &rec.payload;
+    match rec.id {
+        SET_TAB_WINDOW => {
+            let (w, t) = (le_i32(p, 0)?, le_i32(p, 4)?);
+            state.window(w);
+            state.tab(t).window_id = Some(w);
+        }
+        SET_TAB_INDEX_IN_WINDOW => {
+            let (t, i) = (le_i32(p, 0)?, le_i32(p, 4)?);
+            state.tab(t).index_in_window = Some(i);
+        }
+        TAB_NAVIGATION_PATH_PRUNED_FROM_BACK => {
+            let (t, c) = (le_i32(p, 0)?, le_i32(p, 4)?);
+            state.tab(t).prune_from_back(c);
+        }
+        TAB_NAVIGATION_PATH_PRUNED_FROM_FRONT => {
+            let (t, c) = (le_i32(p, 0)?, le_i32(p, 4)?);
+            state.tab(t).prune(0, c);
+        }
+        TAB_NAVIGATION_PATH_PRUNED => {
+            let (t, i, c) = (le_i32(p, 0)?, le_i32(p, 4)?, le_i32(p, 8)?);
+            state.tab(t).prune(i, c);
+        }
+        UPDATE_TAB_NAVIGATION => {
+            let mut r = PickleReader::new(p)?;
+            let t = r.read_i32()?;
+            let nav = read_navigation(&mut r, rec.index, keep_page_state)?;
+            state.tab(t).upsert_navigation(nav);
+        }
+        SET_SELECTED_NAVIGATION_INDEX => {
+            let (t, i) = (le_i32(p, 0)?, le_i32(p, 4)?);
+            state.tab(t).current_navigation_index = Some(i);
+        }
+        SET_SELECTED_TAB_IN_INDEX => {
+            let (w, i) = (le_i32(p, 0)?, le_i32(p, 4)?);
+            state.window(w).selected_tab_index = Some(i);
+        }
+        SET_WINDOW_TYPE => {
+            let (w, ty) = (le_i32(p, 0)?, le_i32(p, 4)?);
+            state.window(w).window_type = Some(ty);
+        }
+        SET_PINNED_STATE => {
+            let t = le_i32(p, 0)?;
+            state.tab(t).pinned = p.get(4).copied().unwrap_or(0) != 0;
+        }
+        SET_EXTENSION_APP_ID => {
+            let (t, s) = pickle_int_string(p)?;
+            state.tab(t).extension_app_id = Some(s);
+        }
+        SET_WINDOW_BOUNDS3 => {
+            let w = le_i32(p, 0)?;
+            state.window(w).bounds = Some(Bounds {
+                x: le_i32(p, 4)?,
+                y: le_i32(p, 8)?,
+                width: le_i32(p, 12)?,
+                height: le_i32(p, 16)?,
+                show_state: le_i32(p, 20)?,
+            });
+        }
+        SET_WINDOW_APP_NAME => {
+            let (w, s) = pickle_int_string(p)?;
+            state.window(w).app_name = Some(s);
+        }
+        TAB_CLOSED => {
+            let (t, when) = (le_i32(p, 0)?, le_i64(p, 8)?);
+            let mut tab = state.tabs.remove(&t).unwrap_or(Tab { id: t, ..Default::default() });
+            tab.closed_at = webkit_micros_to_iso(when);
+            state.closed_tabs.push(tab);
+        }
+        WINDOW_CLOSED => {
+            let (w, when) = (le_i32(p, 0)?, le_i64(p, 8)?);
+            let mut win = state.windows.remove(&w).unwrap_or(Window { id: w, ..Default::default() });
+            win.closed_at = webkit_micros_to_iso(when);
+            let ids: Vec<i32> = state.tabs.values().filter(|t| t.window_id == Some(w)).map(|t| t.id).collect();
+            for id in ids {
+                win.tabs.push(state.tabs.remove(&id).unwrap());
+            }
+            state.closed_windows.push(win);
+        }
+        SESSION_STORAGE_ASSOCIATED => {
+            let (t, s) = pickle_int_string(p)?;
+            state.tab(t).session_storage_id = Some(s);
+        }
+        SET_ACTIVE_WINDOW => state.active_window = Some(le_i32(p, 0)?),
+        LAST_ACTIVE_TIME => {
+            let (t, when) = (le_i32(p, 0)?, le_i64(p, 8)?);
+            state.tab(t).last_active_time = webkit_micros_to_iso(when);
+        }
+        SET_WINDOW_WORKSPACE2 => {
+            let (w, s) = pickle_int_string(p)?;
+            state.window(w).workspace = Some(s);
+        }
+        SET_TAB_GROUP => {
+            let t = le_i32(p, 0)?;
+            let (high, low) = (le_u64(p, 8)?, le_u64(p, 16)?);
+            let has = p.get(24).copied().unwrap_or(0) != 0;
+            state.tab(t).group = has.then(|| token_hex(high, low));
+        }
+        SET_TAB_GROUP_METADATA2 => {
+            let mut r = PickleReader::new(p)?;
+            let token = token_hex(r.read_u64()?, r.read_u64()?);
+            let mut g = TabGroup { token: token.clone(), ..Default::default() };
+            g.title = Some(r.read_string16()?);
+            let c = r.read_u32()?;
+            g.color = Some(c);
+            g.color_name = Some(color_name(c));
+            while r.remaining() >= 4 {
+                // A trailing length-prefixed string holds the saved-group GUID.
+                if r.remaining() >= 8 {
+                    let len = i32::from_le_bytes(r.rest()[0..4].try_into().unwrap());
+                    if len > 0 && len as usize + 4 <= r.remaining() && r.remaining() - 4 - len as usize <= 3 {
+                        g.saved_guid = Some(r.read_string()?);
+                        break;
+                    }
+                }
+                g.extra_ints.push(r.read_i32()?);
+            }
+            state.groups.insert(token, g);
+        }
+        SET_TAB_GUID => {
+            let (t, s) = pickle_int_string(p)?;
+            state.tab(t).guid = Some(s);
+        }
+        SET_TAB_USER_AGENT_OVERRIDE2 => {
+            let (t, s) = pickle_int_string(p)?;
+            state.tab(t).user_agent_override = Some(s);
+        }
+        SET_TAB_DATA => {
+            let mut r = PickleReader::new(p)?;
+            let t = r.read_i32()?;
+            let n = r.read_i32()?;
+            let mut data = BTreeMap::new();
+            for _ in 0..n.max(0) {
+                data.insert(r.read_string()?, r.read_string()?);
+            }
+            state.tab(t).data = data;
+        }
+        SET_WINDOW_USER_TITLE => {
+            let (w, s) = pickle_int_string(p)?;
+            state.window(w).user_title = Some(s);
+        }
+        SET_WINDOW_VISIBLE_ON_ALL_WORKSPACES => {
+            let w = le_i32(p, 0)?;
+            state.window(w).visible_on_all_workspaces = Some(p.get(4).copied().unwrap_or(0) != 0);
+        }
+        ADD_TAB_EXTRA_DATA | ADD_WINDOW_EXTRA_DATA => {
+            let mut r = PickleReader::new(p)?;
+            let id = r.read_i32()?;
+            let (k, v) = (r.read_string()?, r.read_string()?);
+            if rec.id == ADD_TAB_EXTRA_DATA {
+                state.tab(id).extra_data.insert(k, v);
+            } else {
+                state.window(id).extra_data.insert(k, v);
+            }
+        }
+        snss::INITIAL_STATE_MARKER => {}
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+pub fn decode(source_file: &str, bytes: &[u8], keep_page_state: bool) -> Result<SessionSnapshot> {
+    let file = snss::parse(bytes)?;
+    if file.records.is_empty() {
+        bail!("no records");
+    }
+    let mut state = State::default();
+    let mut out = SessionSnapshot {
+        source_file: source_file.to_string(),
+        snss_version: file.version,
+        record_count: file.records.len(),
+        trailing_bytes: file.trailing_bytes,
+        ..Default::default()
+    };
+    for rec in &file.records {
+        if rec.id == snss::INITIAL_STATE_MARKER {
+            out.initial_state_marker_index = Some(rec.index);
+        }
+        match apply(&mut state, rec, keep_page_state) {
+            Ok(true) => {}
+            Ok(false) => out.unknown_commands.push(RawCommand::from_record(rec, None)),
+            Err(e) => out.decode_errors.push(RawCommand::from_record(rec, Some(e.to_string()))),
+        }
+    }
+
+    // Assemble: tabs into windows, groups into windows by tab membership.
+    let State { tabs, mut windows, mut groups, active_window, closed_tabs, closed_windows } = state;
+    for tab in tabs.into_values() {
+        match tab.window_id.and_then(|w| windows.get_mut(&w)) {
+            Some(win) => win.tabs.push(tab),
+            None => out.orphan_tabs.push(tab),
+        }
+    }
+    for win in windows.values_mut() {
+        win.is_active = active_window == Some(win.id);
+        win.tabs.sort_by_key(|t| (t.index_in_window.unwrap_or(i32::MAX), t.id));
+        let mut order: Vec<String> = Vec::new();
+        for t in &win.tabs {
+            if let Some(g) = &t.group {
+                if !order.contains(g) {
+                    order.push(g.clone());
+                }
+            }
+        }
+        for token in order {
+            let mut g = groups.remove(&token).unwrap_or(TabGroup { token: token.clone(), ..Default::default() });
+            g.tab_ids = win.tabs.iter().filter(|t| t.group.as_deref() == Some(&token)).map(|t| t.id).collect();
+            win.tab_groups.push(g);
+        }
+    }
+    out.unreferenced_tab_groups = groups.into_values().collect();
+    out.windows = windows.into_values().collect();
+    out.closed_tabs = closed_tabs;
+    out.closed_windows = closed_windows;
+    out.counts = Counts {
+        windows: out.windows.len(),
+        tabs: out.windows.iter().map(|w| w.tabs.len()).sum::<usize>() + out.orphan_tabs.len(),
+        navigations: out
+            .windows
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .chain(&out.orphan_tabs)
+            .map(|t| t.navigations.len())
+            .sum(),
+        tab_groups: out.windows.iter().map(|w| w.tab_groups.len()).sum(),
+        closed_tabs: out.closed_tabs.len(),
+        closed_windows: out.closed_windows.len(),
+    };
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::navigation::tests::nav_pickle;
+    use crate::pickle::tests::PickleWriter;
+    use crate::snss::tests::build;
+
+    fn ints(v: &[i32]) -> Vec<u8> {
+        v.iter().flat_map(|i| i.to_le_bytes()).collect()
+    }
+
+    fn group_payload(tab: i32, high: u64, low: u64) -> Vec<u8> {
+        let mut p = ints(&[tab, 0]);
+        p.extend(high.to_le_bytes());
+        p.extend(low.to_le_bytes());
+        p.extend([1, 0, 0, 0, 0, 0, 0, 0]);
+        p
+    }
+
+    #[test]
+    fn replays_windows_tabs_groups_and_history() {
+        let meta = PickleWriter::default()
+            .u64(1)
+            .u64(2)
+            .str16("job")
+            .u32(4)
+            .i32(1)
+            .i32(1)
+            .str("cae69379-580f-4950-bcf7-5cb50149a5b5")
+            .finish();
+        let mut closed = ints(&[11, 0]);
+        closed.extend(13_408_803_687_298_281i64.to_le_bytes());
+        let bytes = build(&[
+            (cmd::SET_TAB_WINDOW, ints(&[1, 10])),
+            (cmd::SET_TAB_INDEX_IN_WINDOW, ints(&[10, 0])),
+            (cmd::UPDATE_TAB_NAVIGATION, nav_pickle(10, 0, "https://a/", "A", 1)),
+            (cmd::UPDATE_TAB_NAVIGATION, nav_pickle(10, 1, "https://b/", "B", 2)),
+            (cmd::UPDATE_TAB_NAVIGATION, nav_pickle(10, 2, "https://c/", "C", 3)),
+            (cmd::SET_SELECTED_NAVIGATION_INDEX, ints(&[10, 1])),
+            (cmd::SET_TAB_GROUP, group_payload(10, 1, 2)),
+            (cmd::SET_TAB_GROUP_METADATA2, meta),
+            (cmd::SET_TAB_WINDOW, ints(&[1, 11])),
+            (cmd::UPDATE_TAB_NAVIGATION, nav_pickle(11, 0, "https://closed/", "X", 4)),
+            (snss::INITIAL_STATE_MARKER, vec![]),
+            // Went back to index 1 and navigated: index 2 replaced, history kept as superseded.
+            (cmd::UPDATE_TAB_NAVIGATION, nav_pickle(10, 2, "https://d/", "D", 5)),
+            (cmd::TAB_NAVIGATION_PATH_PRUNED, ints(&[10, 0, 1])),
+            (cmd::TAB_CLOSED, closed),
+            (cmd::SET_ACTIVE_WINDOW, ints(&[1])),
+            (200, vec![1, 2, 3]),
+        ]);
+        let s = decode("Session_x", &bytes, false).unwrap();
+        assert_eq!(s.initial_state_marker_index, Some(10));
+        assert_eq!(s.windows.len(), 1);
+        let w = &s.windows[0];
+        assert!(w.is_active);
+        assert_eq!(w.tabs.len(), 1);
+        let t = &w.tabs[0];
+        let urls: Vec<_> = t.navigations.iter().map(|n| (n.index, n.url.as_str())).collect();
+        assert_eq!(urls, vec![(0, "https://b/"), (1, "https://d/")]);
+        assert_eq!(t.superseded_navigations[0].url, "https://c/");
+        assert_eq!(t.pruned_navigations[0].url, "https://a/");
+        assert_eq!(w.tab_groups.len(), 1);
+        let g = &w.tab_groups[0];
+        assert_eq!(g.title.as_deref(), Some("job"));
+        assert_eq!(g.color_name.as_deref(), Some("green"));
+        assert_eq!(g.extra_ints, vec![1, 1]);
+        assert_eq!(g.saved_guid.as_deref(), Some("cae69379-580f-4950-bcf7-5cb50149a5b5"));
+        assert_eq!(g.tab_ids, vec![10]);
+        assert_eq!(s.closed_tabs.len(), 1);
+        assert_eq!(s.closed_tabs[0].navigations[0].url, "https://closed/");
+        assert_eq!(s.closed_tabs[0].closed_at.as_deref(), Some("2025-11-28T11:41:27.298281Z"));
+        assert_eq!(s.unknown_commands.len(), 1);
+        assert_eq!(s.unknown_commands[0].id, 200);
+        assert!(s.decode_errors.is_empty());
+    }
+}
+}
+
+pub mod tab_restore {
+//! `Sessions/Tabs_*`: Chrome's "recently closed" list (TabRestoreService).
+//!
+//! Entries are a window, a group or a standalone tab. A window/group command declares how many
+//! tab entries follow it; each tab entry starts with a SelectedNavigationInTab command.
+
+use crate::navigation::{Navigation, read_navigation};
+use crate::pickle::PickleReader;
+use crate::session::{color_name, token_hex};
+use crate::snss::{self, RawCommand, Record, le_i32, le_i64};
+use crate::time::webkit_micros_to_iso;
+use anyhow::Result;
+use serde::Serialize;
+
+pub mod cmd {
+    pub const UPDATE_TAB_NAVIGATION: u8 = 1;
+    pub const RESTORED_ENTRY: u8 = 2;
+    pub const SELECTED_NAVIGATION_IN_TAB: u8 = 4;
+    pub const PINNED_STATE: u8 = 5;
+    pub const SET_EXTENSION_APP_ID: u8 = 6;
+    pub const SET_WINDOW_APP_NAME: u8 = 7;
+    pub const WINDOW: u8 = 9;
+    pub const SET_TAB_GROUP_DATA: u8 = 10;
+    pub const SET_WINDOW_USER_TITLE: u8 = 12;
+    pub const GROUP: u8 = 13;
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ClosedTab {
+    pub id: i32,
+    pub closed_at: Option<String>,
+    pub current_navigation_index: i32,
+    pub pinned: Option<bool>,
+    pub extension_app_id: Option<String>,
+    pub group: Option<GroupRef>,
+    pub navigations: Vec<Navigation>,
+    /// Commands applying to this tab that are kept verbatim.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub raw_commands: Vec<RawCommand>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct GroupRef {
+    pub token: Option<String>,
+    pub title: Option<String>,
+    pub color: Option<u32>,
+    pub color_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ClosedContainer {
+    pub id: i32,
+    pub closed_at: Option<String>,
+    pub selected_tab_index: Option<i32>,
+    pub declared_tab_count: i32,
+    pub app_name: Option<String>,
+    pub user_title: Option<String>,
+    pub group: Option<GroupRef>,
+    /// Fields after the decoded prefix (bounds, show state, workspace, ...), as integers/strings.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_fields: Vec<serde_json::Value>,
+    pub tabs: Vec<ClosedTab>,
+    pub payload: RawCommand,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Entry {
+    Tab(ClosedTab),
+    Window(ClosedContainer),
+    Group(ClosedContainer),
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct RecentlyClosed {
+    pub source_file: String,
+    pub snss_version: i32,
+    pub record_count: usize,
+    pub trailing_bytes: usize,
+    pub entries: Vec<Entry>,
+    /// Entry ids that the user restored (Chrome would drop them from the list).
+    pub restored_entry_ids: Vec<i32>,
+    pub unknown_commands: Vec<RawCommand>,
+    pub decode_errors: Vec<RawCommand>,
+}
+
+/// Decode remaining pickle values greedily: strings where a plausible length prefix exists, ints otherwise.
+fn greedy_values(r: &mut PickleReader) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    while r.remaining() >= 4 {
+        let rest = r.rest();
+        let len = i32::from_le_bytes(rest[0..4].try_into().unwrap());
+        if len > 0 && (len as usize) + 4 <= rest.len() {
+            let s = &rest[4..4 + len as usize];
+            if s.iter().all(|b| (0x20..0x7f).contains(b)) {
+                if let Ok(v) = r.read_string() {
+                    out.push(v.into());
+                    continue;
+                }
+            }
+        }
+        match r.read_i32() {
+            Ok(v) => out.push(v.into()),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn decode_window(rec: &Record) -> Result<ClosedContainer> {
+    let mut r = PickleReader::new(&rec.payload)?;
+    let mut c = ClosedContainer {
+        id: r.read_i32()?,
+        selected_tab_index: Some(r.read_i32()?),
+        declared_tab_count: r.read_i32()?,
+        payload: RawCommand::from_record(rec, None),
+        ..Default::default()
+    };
+    c.closed_at = webkit_micros_to_iso(r.read_i64()?);
+    c.extra_fields = greedy_values(&mut r);
+    Ok(c)
+}
+
+fn decode_group(rec: &Record) -> Result<ClosedContainer> {
+    // Layout varies across versions: id, token(high, low), title16, color, selected index, count, timestamp.
+    let mut r = PickleReader::new(&rec.payload)?;
+    let id = r.read_i32()?;
+    let token = token_hex(r.read_u64()?, r.read_u64()?);
+    let title = r.read_string16()?;
+    let color = r.read_u32()?;
+    let mut c = ClosedContainer {
+        id,
+        group: Some(GroupRef { token: Some(token), title: Some(title), color: Some(color), color_name: Some(color_name(color)) }),
+        payload: RawCommand::from_record(rec, None),
+        ..Default::default()
+    };
+    c.selected_tab_index = Some(r.read_i32()?);
+    c.declared_tab_count = r.read_i32()?;
+    c.closed_at = webkit_micros_to_iso(r.read_i64()?);
+    c.extra_fields = greedy_values(&mut r);
+    Ok(c)
+}
+
+pub fn decode(source_file: &str, bytes: &[u8], keep_page_state: bool) -> Result<RecentlyClosed> {
+    let file = snss::parse(bytes)?;
+    let mut out = RecentlyClosed {
+        source_file: source_file.to_string(),
+        snss_version: file.version,
+        record_count: file.records.len(),
+        trailing_bytes: file.trailing_bytes,
+        ..Default::default()
+    };
+    // Open container waiting for `remaining` tabs.
+    let mut container: Option<(bool, ClosedContainer, i32)> = None;
+    let mut tab: Option<ClosedTab> = None;
+
+    fn flush_tab(tab: &mut Option<ClosedTab>, container: &mut Option<(bool, ClosedContainer, i32)>, out: &mut RecentlyClosed) {
+        if let Some(t) = tab.take() {
+            if let Some((_, c, remaining)) = container.as_mut() {
+                c.tabs.push(t);
+                *remaining -= 1;
+            } else {
+                out.entries.push(Entry::Tab(t));
+            }
+        }
+        if container.as_ref().is_some_and(|(_, _, r)| *r <= 0) {
+            flush_container(container, out);
+        }
+    }
+    fn flush_container(container: &mut Option<(bool, ClosedContainer, i32)>, out: &mut RecentlyClosed) {
+        if let Some((is_window, c, _)) = container.take() {
+            out.entries.push(if is_window { Entry::Window(c) } else { Entry::Group(c) });
+        }
+    }
+
+    for rec in &file.records {
+        let result: Result<bool> = (|| {
+            let p = &rec.payload;
+            match rec.id {
+                cmd::WINDOW | cmd::GROUP => {
+                    flush_tab(&mut tab, &mut container, &mut out);
+                    flush_container(&mut container, &mut out);
+                    let is_window = rec.id == cmd::WINDOW;
+                    let c = if is_window { decode_window(rec)? } else { decode_group(rec)? };
+                    let n = c.declared_tab_count;
+                    container = Some((is_window, c, n));
+                }
+                cmd::SELECTED_NAVIGATION_IN_TAB => {
+                    flush_tab(&mut tab, &mut container, &mut out);
+                    let ts = if p.len() >= 16 { le_i64(p, 8)? } else { 0 };
+                    tab = Some(ClosedTab {
+                        id: le_i32(p, 0)?,
+                        current_navigation_index: le_i32(p, 4)?,
+                        closed_at: webkit_micros_to_iso(ts),
+                        ..Default::default()
+                    });
+                }
+                cmd::UPDATE_TAB_NAVIGATION => {
+                    let mut r = PickleReader::new(p)?;
+                    let _tab_id = r.read_i32()?;
+                    let nav = read_navigation(&mut r, rec.index, keep_page_state)?;
+                    match tab.as_mut() {
+                        Some(t) => t.navigations.push(nav),
+                        None => anyhow::bail!("navigation without tab entry"),
+                    }
+                }
+                cmd::RESTORED_ENTRY => out.restored_entry_ids.push(le_i32(p, 0)?),
+                cmd::PINNED_STATE => match tab.as_mut() {
+                    Some(t) => t.pinned = Some(p.first().copied().unwrap_or(0) != 0),
+                    None => return Ok(false),
+                },
+                cmd::SET_EXTENSION_APP_ID => {
+                    let mut r = PickleReader::new(p)?;
+                    let _id = r.read_i32()?;
+                    let s = r.read_string()?;
+                    match tab.as_mut() {
+                        Some(t) => t.extension_app_id = Some(s),
+                        None => return Ok(false),
+                    }
+                }
+                cmd::SET_WINDOW_APP_NAME | cmd::SET_WINDOW_USER_TITLE => {
+                    let mut r = PickleReader::new(p)?;
+                    let _id = r.read_i32()?;
+                    let s = r.read_string()?;
+                    match container.as_mut() {
+                        Some((_, c, _)) if rec.id == cmd::SET_WINDOW_APP_NAME => c.app_name = Some(s),
+                        Some((_, c, _)) => c.user_title = Some(s),
+                        None => return Ok(false),
+                    }
+                }
+                cmd::SET_TAB_GROUP_DATA => {
+                    let mut r = PickleReader::new(p)?;
+                    let _id = r.read_i32()?;
+                    let token = token_hex(r.read_u64()?, r.read_u64()?);
+                    let title = r.read_string16()?;
+                    let color = r.read_u32()?;
+                    match tab.as_mut() {
+                        Some(t) => {
+                            t.group = Some(GroupRef { token: Some(token), title: Some(title), color: Some(color), color_name: Some(color_name(color)) })
+                        }
+                        None => return Ok(false),
+                    }
+                }
+                _ => return Ok(false),
+            }
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => {}
+            Ok(false) => {
+                let raw = RawCommand::from_record(rec, None);
+                match tab.as_mut() {
+                    Some(t) => t.raw_commands.push(raw),
+                    None => out.unknown_commands.push(raw),
+                }
+            }
+            Err(e) => out.decode_errors.push(RawCommand::from_record(rec, Some(e.to_string()))),
+        }
+    }
+    flush_tab(&mut tab, &mut container, &mut out);
+    flush_container(&mut container, &mut out);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::navigation::tests::nav_pickle;
+    use crate::pickle::tests::PickleWriter;
+    use crate::snss::tests::build;
+
+    fn sel(id: i32, idx: i32, ts: i64) -> Vec<u8> {
+        let mut v = id.to_le_bytes().to_vec();
+        v.extend(idx.to_le_bytes());
+        v.extend(ts.to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn groups_tabs_into_windows_and_standalone_entries() {
+        let window = PickleWriter::default().i32(100).i32(0).i32(2).i64(13_408_803_687_298_281).i32(5).str("ws").finish();
+        let bytes = build(&[
+            (cmd::SELECTED_NAVIGATION_IN_TAB, sel(1, 0, 13_408_803_687_298_281)),
+            (cmd::UPDATE_TAB_NAVIGATION, nav_pickle(1, 0, "https://solo/", "S", 1)),
+            (cmd::WINDOW, window),
+            (cmd::SELECTED_NAVIGATION_IN_TAB, sel(2, 1, 0)),
+            (cmd::UPDATE_TAB_NAVIGATION, nav_pickle(2, 0, "https://w1a/", "A", 1)),
+            (cmd::UPDATE_TAB_NAVIGATION, nav_pickle(2, 1, "https://w1b/", "B", 2)),
+            (cmd::SELECTED_NAVIGATION_IN_TAB, sel(3, 0, 0)),
+            (cmd::UPDATE_TAB_NAVIGATION, nav_pickle(3, 0, "https://w2/", "C", 3)),
+            (cmd::SELECTED_NAVIGATION_IN_TAB, sel(4, 0, 0)),
+            (cmd::UPDATE_TAB_NAVIGATION, nav_pickle(4, 0, "https://after/", "D", 4)),
+            (cmd::RESTORED_ENTRY, 1i32.to_le_bytes().to_vec()),
+        ]);
+        let rc = decode("Tabs_x", &bytes, false).unwrap();
+        assert_eq!(rc.entries.len(), 3);
+        match &rc.entries[0] {
+            Entry::Tab(t) => {
+                assert_eq!(t.navigations[0].url, "https://solo/");
+                assert_eq!(t.closed_at.as_deref(), Some("2025-11-28T11:41:27.298281Z"));
+            }
+            other => panic!("{other:?}"),
+        }
+        match &rc.entries[1] {
+            Entry::Window(w) => {
+                assert_eq!(w.tabs.len(), 2);
+                assert_eq!(w.tabs[0].navigations.len(), 2);
+                assert_eq!(w.extra_fields, vec![serde_json::json!(5), serde_json::json!("ws")]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(&rc.entries[2], Entry::Tab(t) if t.id == 4));
+        assert_eq!(rc.restored_entry_ids, vec![1]);
+    }
+}
+}
+
+pub mod bookmarks {
+//! `Bookmarks` JSON: preserved verbatim, enriched with ISO dates and folder paths.
+
+use crate::time::webkit_str_to_iso;
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct FlatBookmark {
+    pub path: Vec<String>,
+    pub name: String,
+    pub url: String,
+    pub guid: Option<String>,
+    pub id: Option<String>,
+    pub date_added: Option<String>,
+    pub date_last_used: Option<String>,
+}
+
+pub struct Bookmarks {
+    /// The original document with `*_iso` siblings added next to every `date_*` field.
+    pub tree: Value,
+    pub flat: Vec<FlatBookmark>,
+    pub folders: usize,
+}
+
+const DATE_FIELDS: [&str; 3] = ["date_added", "date_last_used", "date_modified"];
+
+fn enrich(node: &mut Map<String, Value>, path: &mut Vec<String>, flat: &mut Vec<FlatBookmark>, folders: &mut usize) {
+    for f in DATE_FIELDS {
+        if let Some(iso) = node.get(f).and_then(Value::as_str).and_then(webkit_str_to_iso) {
+            node.insert(format!("{f}_iso"), Value::String(iso));
+        }
+    }
+    let name = node.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+    let get = |k: &str| node.get(k).and_then(Value::as_str).map(str::to_string);
+    if let Some(url) = get("url") {
+        flat.push(FlatBookmark {
+            path: path.clone(),
+            name,
+            url,
+            guid: get("guid"),
+            id: get("id"),
+            date_added: get("date_added_iso"),
+            date_last_used: get("date_last_used_iso"),
+        });
+    } else if let Some(Value::Array(children)) = node.get_mut("children") {
+        *folders += 1;
+        path.push(name);
+        for c in children.iter_mut() {
+            if let Value::Object(m) = c {
+                enrich(m, path, flat, folders);
+            }
+        }
+        path.pop();
+    }
+}
+
+pub fn parse(bytes: &[u8]) -> anyhow::Result<Bookmarks> {
+    let mut tree: Value = serde_json::from_slice(bytes)?;
+    let mut flat = Vec::new();
+    let mut folders = 0;
+    if let Some(Value::Object(roots)) = tree.get_mut("roots") {
+        for (key, root) in roots.iter_mut() {
+            if let Value::Object(m) = root {
+                let mut path = vec![format!("[{key}]")];
+                // The root's own name is shown in paths via its key, so start enrichment on children.
+                for f in DATE_FIELDS {
+                    if let Some(iso) = m.get(f).and_then(Value::as_str).and_then(webkit_str_to_iso) {
+                        m.insert(format!("{f}_iso"), Value::String(iso));
+                    }
+                }
+                if let Some(Value::Array(children)) = m.get_mut("children") {
+                    folders += 1;
+                    for c in children.iter_mut() {
+                        if let Value::Object(cm) = c {
+                            enrich(cm, &mut path, &mut flat, &mut folders);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Bookmarks { tree, flat, folders })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enriches_and_flattens_preserving_unknown_fields() {
+        let doc = br#"{"checksum":"c","version":1,"sync_metadata":"AAAA","roots":{
+          "bookmark_bar":{"name":"Bookmarks bar","type":"folder","date_added":"13408803687298281","children":[
+            {"name":"Dev","type":"folder","children":[
+              {"name":"Rust","type":"url","url":"https://rust-lang.org/","guid":"g1","id":"5",
+               "date_added":"13408803687298281","meta_info":{"k":"v"}}]}]},
+          "other":{"name":"Other","type":"folder","children":[]}}}"#;
+        let b = parse(doc).unwrap();
+        assert_eq!(b.flat.len(), 1);
+        assert_eq!(b.flat[0].path, vec!["[bookmark_bar]", "Dev"]);
+        assert_eq!(b.flat[0].date_added.as_deref(), Some("2025-11-28T11:41:27.298281Z"));
+        assert_eq!(b.folders, 3);
+        let rust = &b.tree["roots"]["bookmark_bar"]["children"][0]["children"][0];
+        assert_eq!(rust["meta_info"]["k"], "v");
+        assert_eq!(rust["date_added"], "13408803687298281");
+        assert_eq!(b.tree["sync_metadata"], "AAAA");
+        assert_eq!(b.tree["roots"]["bookmark_bar"]["date_added_iso"], "2025-11-28T11:41:27.298281Z");
+    }
+}
+}
+
+pub mod profiles {
+//! Profile discovery from `Local State` plus any profile-looking directory on disk.
+
+use serde::Serialize;
+use serde_json::Value;
+use std::path::Path;
+
+#[derive(Debug, Serialize, Clone)]
+pub struct Profile {
+    /// Directory name under the user-data dir, e.g. `Default`, `Profile 10`.
+    pub dir: String,
+    pub name: Option<String>,
+    pub user_name: Option<String>,
+    pub gaia_name: Option<String>,
+    pub exists_on_disk: bool,
+    pub listed_in_local_state: bool,
+    /// Full `profile.info_cache` entry, verbatim.
+    pub info: Value,
+}
+
+fn is_profile_dir(dir: &Path) -> bool {
+    dir.join("Preferences").is_file() && (dir.join("History").is_file() || dir.join("Bookmarks").is_file() || dir.join("Sessions").is_dir())
+}
+
+pub fn discover(user_data: &Path, local_state: Option<&Value>) -> Vec<Profile> {
+    let mut out: Vec<Profile> = Vec::new();
+    if let Some(Value::Object(cache)) = local_state.and_then(|v| v.pointer("/profile/info_cache")) {
+        for (dir, info) in cache {
+            let s = |k: &str| info.get(k).and_then(Value::as_str).map(str::to_string);
+            out.push(Profile {
+                dir: dir.clone(),
+                name: s("name"),
+                user_name: s("user_name").filter(|x| !x.is_empty()),
+                gaia_name: s("gaia_name").filter(|x| !x.is_empty()),
+                exists_on_disk: user_data.join(dir).is_dir(),
+                listed_in_local_state: true,
+                info: info.clone(),
+            });
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(user_data) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if out.iter().any(|p| p.dir == name) || !is_profile_dir(&e.path()) {
+                continue;
+            }
+            out.push(Profile {
+                dir: name,
+                name: None,
+                user_name: None,
+                gaia_name: None,
+                exists_on_disk: true,
+                listed_in_local_state: false,
+                info: Value::Null,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.dir.cmp(&b.dir));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_local_state_and_disk() {
+        let dir = crate::testdir::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("Default")).unwrap();
+        let unlisted = dir.path().join("Profile 3");
+        std::fs::create_dir_all(unlisted.join("Sessions")).unwrap();
+        std::fs::write(unlisted.join("Preferences"), "{}").unwrap();
+        std::fs::create_dir_all(dir.path().join("Crashpad")).unwrap();
+        let ls: Value = serde_json::json!({"profile":{"info_cache":{
+            "Default":{"name":"Person 1","user_name":"a@b"},
+            "Profile 9":{"name":"gone","user_name":""}}}});
+        let p = discover(dir.path(), Some(&ls));
+        let dirs: Vec<_> = p.iter().map(|p| (p.dir.as_str(), p.exists_on_disk, p.listed_in_local_state)).collect();
+        assert_eq!(dirs, vec![("Default", true, true), ("Profile 3", true, false), ("Profile 9", false, true)]);
+        assert_eq!(p[0].user_name.as_deref(), Some("a@b"));
+        assert_eq!(p[2].user_name, None);
+    }
+}
+}
+
+pub mod archive {
+//! Verbatim copy of source files with sha256, so nothing depends on parser completeness.
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ArchivedFile {
+    /// Path relative to the Chrome user-data dir, forward slashes.
+    pub path: String,
+    pub status: Status,
+    pub size: Option<u64>,
+    pub modified: Option<String>,
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Copied,
+    /// Exclusively locked by a running Chrome (Windows sharing violation).
+    Locked,
+    Error,
+}
+
+/// Files and directories (relative to a profile dir) that hold the data we import.
+pub const PROFILE_ITEMS: &[&str] = &[
+    "Bookmarks",
+    "Bookmarks.bak",
+    "Preferences",
+    "Secure Preferences",
+    "History",
+    "History-journal",
+    "History-wal",
+    "Sessions",
+    "Current Session",
+    "Current Tabs",
+    "Last Session",
+    "Last Tabs",
+    "Sync Data/LevelDB",
+    // Icons, most-visited tiles and omnibox shortcuts (what you typed -> where you went).
+    "Favicons",
+    "Favicons-journal",
+    "Top Sites",
+    "Top Sites-journal",
+    "Shortcuts",
+    "Shortcuts-journal",
+];
+
+pub fn copy_hash(src: &Path, dst: &Path) -> io::Result<(u64, String)> {
+    let mut input = File::open(src)?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut output = File::create(dst)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        output.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    output.flush()?;
+    Ok((total, hex::encode(hasher.finalize())))
+}
+
+fn is_lock_error(e: &io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33)
+    matches!(e.raw_os_error(), Some(32) | Some(33)) || e.kind() == io::ErrorKind::ResourceBusy
+}
+
+pub fn archive_file(user_data: &Path, rel: &str, raw_root: &Path) -> ArchivedFile {
+    let src = user_data.join(rel);
+    let meta = fs::metadata(&src).ok();
+    let modified = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
+    let size = meta.as_ref().map(|m| m.len());
+    match copy_hash(&src, &raw_root.join(rel)) {
+        Ok((n, sha)) => ArchivedFile { path: rel.to_string(), status: Status::Copied, size: Some(n), modified, sha256: Some(sha), error: None },
+        Err(e) => {
+            let _ = fs::remove_file(raw_root.join(rel));
+            ArchivedFile {
+                path: rel.to_string(),
+                status: if is_lock_error(&e) { Status::Locked } else { Status::Error },
+                size,
+                modified,
+                sha256: None,
+                error: Some(e.to_string()),
+            }
+        }
+    }
+}
+
+/// Name, size and mtime of every file in a directory (non-recursive), to detect concurrent writes.
+fn listing(dir: &Path) -> Vec<(String, u64, Option<std::time::SystemTime>)> {
+    let mut v: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            m.is_file().then(|| (e.file_name().to_string_lossy().into_owned(), m.len(), m.modified().ok()))
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// Copy a directory that a live process may be rewriting (LevelDB compaction): retry until the
+/// listing is identical before and after the copy. Returns the files and the attempts used.
+pub fn archive_dir_consistent(user_data: &Path, rel: &str, raw_root: &Path, max_attempts: usize) -> (Vec<ArchivedFile>, usize, bool) {
+    let src = user_data.join(rel);
+    let mut last = Vec::new();
+    for attempt in 1..=max_attempts {
+        let _ = fs::remove_dir_all(raw_root.join(rel));
+        let before = listing(&src);
+        last = expand(user_data, rel).iter().map(|f| archive_file(user_data, f, raw_root)).collect();
+        if listing(&src) == before {
+            return (last, attempt, true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250 * attempt as u64));
+    }
+    (last, max_attempts, false)
+}
+
+/// Recursively list files under `user_data/rel` (or the single file), relative paths.
+pub fn expand(user_data: &Path, rel: &str) -> Vec<String> {
+    let p = user_data.join(rel);
+    if p.is_file() {
+        return vec![rel.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![p];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(r) = path.strip_prefix(user_data) {
+                out.push(r.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_and_hashes_directory_tree() {
+        let src = crate::testdir::tempdir().unwrap();
+        let dst = crate::testdir::tempdir().unwrap();
+        fs::create_dir_all(src.path().join("P/Sessions")).unwrap();
+        fs::write(src.path().join("P/Sessions/Session_1"), b"abc").unwrap();
+        fs::write(src.path().join("P/Bookmarks"), b"{}").unwrap();
+        let files = expand(src.path(), "P/Sessions");
+        assert_eq!(files, vec!["P/Sessions/Session_1"]);
+        let a = archive_file(src.path(), &files[0], dst.path());
+        assert_eq!(a.status, Status::Copied);
+        assert_eq!(a.sha256.as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        assert_eq!(fs::read(dst.path().join("P/Sessions/Session_1")).unwrap(), b"abc");
+        let missing = archive_file(src.path(), "P/Nope", dst.path());
+        assert_eq!(missing.status, Status::Error);
+    }
+}
+}
+
+pub mod protobuf {
+//! Schema-less protobuf decoding into JSON, used for sync stores whose .proto may change.
+
+use base64::Engine;
+use serde_json::{Map, Value, json};
+
+fn varint(b: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *b.get(*pos)?;
+        *pos += 1;
+        v |= ((byte & 0x7f) as u64) << shift;
+        if byte & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Parse a whole buffer as a message; `None` if it is not a well-formed message.
+pub fn decode_message(b: &[u8], depth: usize) -> Option<Vec<(u32, Value)>> {
+    if depth > 16 {
+        return None;
+    }
+    let mut pos = 0;
+    let mut fields = Vec::new();
+    while pos < b.len() {
+        let key = varint(b, &mut pos)?;
+        let (field, wire) = ((key >> 3) as u32, key & 7);
+        if field == 0 {
+            return None;
+        }
+        let value = match wire {
+            0 => json!(varint(b, &mut pos)?),
+            1 => {
+                let v = u64::from_le_bytes(b.get(pos..pos + 8)?.try_into().ok()?);
+                pos += 8;
+                json!({ "fixed64": v, "double": f64::from_bits(v) })
+            }
+            2 => {
+                let len = varint(b, &mut pos)? as usize;
+                let data = b.get(pos..pos.checked_add(len)?)?;
+                pos += len;
+                length_delimited(data, depth)
+            }
+            5 => {
+                let v = u32::from_le_bytes(b.get(pos..pos + 4)?.try_into().ok()?);
+                pos += 4;
+                json!({ "fixed32": v, "float": f32::from_bits(v) })
+            }
+            _ => return None,
+        };
+        fields.push((field, value));
+    }
+    Some(fields)
+}
+
+fn length_delimited(data: &[u8], depth: usize) -> Value {
+    if let Ok(s) = std::str::from_utf8(data) {
+        if !data.is_empty() && s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t') {
+            return Value::String(s.to_string());
+        }
+    }
+    if !data.is_empty() {
+        if let Some(fields) = decode_message(data, depth + 1) {
+            return to_object(fields);
+        }
+    }
+    json!({ "bytes_b64": base64::engine::general_purpose::STANDARD.encode(data) })
+}
+
+/// Field numbers become keys; repeated fields become arrays.
+pub fn to_object(fields: Vec<(u32, Value)>) -> Value {
+    let mut grouped: std::collections::BTreeMap<u32, Vec<Value>> = Default::default();
+    for (f, v) in fields {
+        grouped.entry(f).or_default().push(v);
+    }
+    let mut m = Map::new();
+    for (f, mut vs) in grouped {
+        let v = if vs.len() == 1 { vs.pop().unwrap() } else { Value::Array(vs) };
+        m.insert(f.to_string(), v);
+    }
+    Value::Object(m)
+}
+
+pub fn decode_to_json(b: &[u8]) -> Value {
+    match decode_message(b, 0) {
+        Some(f) => to_object(f),
+        None => json!({ "bytes_b64": base64::engine::general_purpose::STANDARD.encode(b) }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_nested_message_strings_and_varints() {
+        // field1 = "abc", field2 = 150, field4 = { field2 = "t" }
+        let b = [0x0a, 3, b'a', b'b', b'c', 0x10, 0x96, 0x01, 0x22, 3, 0x12, 1, b't'];
+        let v = decode_to_json(&b);
+        assert_eq!(v["1"], "abc");
+        assert_eq!(v["2"], 150);
+        assert_eq!(v["4"]["2"], "t");
+    }
+
+    #[test]
+    fn invalid_message_falls_back_to_bytes() {
+        let v = decode_to_json(&[0xff, 0xff]);
+        assert!(v["bytes_b64"].is_string());
+    }
+}
+}
+
+pub mod saved_groups {
+//! Saved (closed or open-and-saved) tab groups from the profile's `Sync Data/LevelDB` store.
+//!
+//! Chrome stores sync data types in one LevelDB; saved tab groups use keys like
+//! `saved_tab_group-dt-<guid>` (data) and `saved_tab_group-md-<guid>` (sync metadata). Values are
+//! protobufs (`SavedTabGroupSpecifics`, possibly wrapped). We decode them schema-less and then
+//! interpret the well-known fields, always keeping the generic tree.
+
+use crate::protobuf::decode_to_json;
+use crate::time::webkit_micros_to_iso;
+use anyhow::{Context, Result};
+use base64::Engine;
+use rusty_leveldb::{DB, LdbIterator, Options};
+use serde::Serialize;
+use serde_json::Value;
+use std::path::Path;
+
+#[derive(Debug, Serialize, Default)]
+pub struct SavedGroup {
+    pub guid: String,
+    pub title: Option<String>,
+    pub color: Option<u64>,
+    pub created: Option<String>,
+    pub updated: Option<String>,
+    pub tabs: Vec<SavedTab>,
+    pub decoded: Value,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct SavedTab {
+    pub guid: String,
+    pub group_guid: Option<String>,
+    pub url: Option<String>,
+    pub title: Option<String>,
+    pub position: Option<u64>,
+    pub created: Option<String>,
+    pub updated: Option<String>,
+    pub decoded: Value,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct SavedGroups {
+    pub groups: Vec<SavedGroup>,
+    /// Tabs whose group record was not found.
+    pub orphan_tabs: Vec<SavedTab>,
+    /// Every key with the tab-group prefixes, verbatim (key + base64 value), for lossless re-decoding.
+    pub raw_entries: Vec<RawEntry>,
+    /// Counts of key prefixes present in the store (to spot other interesting data types).
+    pub key_prefixes: std::collections::BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RawEntry {
+    pub key: String,
+    pub value_b64: String,
+}
+
+fn is_guid(s: &str) -> bool {
+    s.len() == 36 && s.chars().filter(|c| *c == '-').count() == 4
+}
+
+/// Find the `SavedTabGroupSpecifics` object: field 1 is a GUID string and field 4 or 5 a message.
+fn find_specifics(v: &Value) -> Option<&Value> {
+    let obj = v.as_object()?;
+    if obj.get("1").and_then(Value::as_str).is_some_and(is_guid) && (obj.get("4").is_some_and(Value::is_object) || obj.get("5").is_some_and(Value::is_object)) {
+        return Some(v);
+    }
+    obj.values().filter(|x| x.is_object()).find_map(find_specifics)
+}
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+fn u(v: &Value, k: &str) -> Option<u64> {
+    v.get(k).and_then(Value::as_u64)
+}
+
+fn time(v: &Value, k: &str) -> Option<String> {
+    u(v, k).and_then(|t| webkit_micros_to_iso(t as i64))
+}
+
+pub fn interpret(entries: &[(String, Vec<u8>)]) -> SavedGroups {
+    let mut out = SavedGroups::default();
+    let mut tabs = Vec::new();
+    for (key, value) in entries {
+        if !key.starts_with("saved_tab_group-dt-") {
+            continue;
+        }
+        let decoded = decode_to_json(value);
+        let Some(spec) = find_specifics(&decoded) else {
+            out.orphan_tabs.push(SavedTab { guid: key.clone(), decoded, ..Default::default() });
+            continue;
+        };
+        let guid = s(spec, "1").unwrap_or_default();
+        if let Some(g) = spec.get("4") {
+            out.groups.push(SavedGroup {
+                guid,
+                title: s(g, "2"),
+                color: u(g, "3"),
+                created: time(spec, "2"),
+                updated: time(spec, "3"),
+                tabs: Vec::new(),
+                decoded: decoded.clone(),
+            });
+        } else if let Some(t) = spec.get("5") {
+            // SavedTabGroupTab: group_guid=1, position=2, url=3, title=4.
+            tabs.push(SavedTab {
+                guid,
+                group_guid: s(t, "1"),
+                position: u(t, "2"),
+                url: s(t, "3"),
+                title: s(t, "4"),
+                created: time(spec, "2"),
+                updated: time(spec, "3"),
+                decoded: decoded.clone(),
+            });
+        }
+    }
+    tabs.sort_by_key(|t| t.position.unwrap_or(u64::MAX));
+    for t in tabs {
+        match out.groups.iter_mut().find(|g| Some(&g.guid) == t.group_guid.as_ref()) {
+            Some(g) => g.tabs.push(t),
+            None => out.orphan_tabs.push(t),
+        }
+    }
+    out
+}
+
+fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for e in std::fs::read_dir(src)? {
+        let e = e?;
+        if e.path().is_file() && e.file_name() != "LOCK" {
+            std::fs::copy(e.path(), dst.join(e.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Read all entries from a LevelDB directory. The directory is copied to a scratch location first
+/// because opening a LevelDB may write to it (log recovery), and the source must stay untouched.
+pub fn read_leveldb(dir: &Path, scratch: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    copy_dir(dir, scratch).context("copy leveldb to scratch")?;
+    let opts = Options { create_if_missing: false, ..Default::default() };
+    let mut db = DB::open(scratch, opts).map_err(|e| anyhow::anyhow!("open leveldb: {e}"))?;
+    let mut it = db.new_iter().map_err(|e| anyhow::anyhow!("iterate leveldb: {e}"))?;
+    let mut out = Vec::new();
+    while let Some((k, v)) = it.next() {
+        out.push((String::from_utf8_lossy(&k).into_owned(), v.to_vec()));
+    }
+    Ok(out)
+}
+
+pub fn extract(entries: &[(String, Vec<u8>)]) -> SavedGroups {
+    let mut out = interpret(entries);
+    for (k, v) in entries {
+        let prefix = k.split(['-', ':']).next().unwrap_or("").to_string();
+        *out.key_prefixes.entry(prefix).or_default() += 1;
+        if k.starts_with("saved_tab_group") || k.starts_with("shared_tab_group") {
+            out.raw_entries.push(RawEntry { key: k.clone(), value_b64: base64::engine::general_purpose::STANDARD.encode(v) });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ld(field: u8, data: &[u8]) -> Vec<u8> {
+        let mut v = vec![(field << 3) | 2, data.len() as u8];
+        v.extend(data);
+        v
+    }
+    fn vi(field: u8, x: u8) -> Vec<u8> {
+        vec![field << 3, x]
+    }
+
+    #[test]
+    fn interprets_groups_and_tabs() {
+        let g_guid = "11111111-2222-3333-4444-555555555555";
+        let t_guid = "aaaaaaaa-2222-3333-4444-555555555555";
+        let mut group = ld(1, g_guid.as_bytes());
+        group.extend(ld(4, &[ld(2, b"job"), vi(3, 4)].concat()));
+        let mut tab = ld(1, t_guid.as_bytes());
+        tab.extend(ld(5, &[ld(1, g_guid.as_bytes()), vi(2, 0), ld(3, b"https://x/"), ld(4, b"X")].concat()));
+        // Wrapped in an outer message (field 1) like SavedTabGroupData.
+        let wrapped_tab = ld(1, &tab);
+        let entries = vec![
+            (format!("saved_tab_group-dt-{g_guid}"), group),
+            (format!("saved_tab_group-dt-{t_guid}"), wrapped_tab),
+            ("bookmarks-dt-1".to_string(), vec![1]),
+        ];
+        let sg = extract(&entries);
+        assert_eq!(sg.groups.len(), 1);
+        assert_eq!(sg.groups[0].title.as_deref(), Some("job"));
+        assert_eq!(sg.groups[0].color, Some(4));
+        assert_eq!(sg.groups[0].tabs.len(), 1);
+        assert_eq!(sg.groups[0].tabs[0].url.as_deref(), Some("https://x/"));
+        assert_eq!(sg.raw_entries.len(), 2);
+        assert_eq!(sg.key_prefixes["bookmarks"], 1);
+    }
+}
+}
+
+pub mod history {
+//! `History` SQLite: every column of `urls` and `visits` as JSON lines.
+
+use crate::time::webkit_micros_to_iso;
+use anyhow::Result;
+use base64::Engine;
+use rusqlite::{Connection, OpenFlags, types::ValueRef};
+use serde_json::{Map, Value};
+use std::io::Write;
+use std::path::Path;
+
+/// Columns holding Chrome timestamps; an `_iso` sibling is added for each.
+const TIME_COLUMNS: [&str; 6] = ["last_visit_time", "visit_time", "start_time", "end_time", "last_access_time", "time_slot"];
+
+/// Open read-only and immutable so SQLite never writes next to the archived copy.
+pub fn open(path: &Path) -> Result<Connection> {
+    let uri = format!("file:{}?immutable=1", path.to_string_lossy().replace('\\', "/"));
+    Ok(Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)?)
+}
+
+pub fn tables(conn: &Connection) -> Result<Vec<String>> {
+    let mut st = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")?;
+    let names = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(names)
+}
+
+/// Stream `SELECT * FROM table` to JSON lines; returns the row count.
+pub fn export_table(conn: &Connection, table: &str, out: &mut impl Write) -> Result<usize> {
+    let mut st = conn.prepare(&format!("SELECT * FROM \"{}\"", table.replace('"', "\"\"")))?;
+    let cols: Vec<String> = st.column_names().into_iter().map(|s| s.to_string()).collect();
+    let mut rows = st.query([])?;
+    let mut n = 0;
+    while let Some(row) = rows.next()? {
+        let mut m = Map::new();
+        for (i, c) in cols.iter().enumerate() {
+            let v = match row.get_ref(i)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(x) => {
+                    if TIME_COLUMNS.contains(&c.as_str()) {
+                        if let Some(iso) = webkit_micros_to_iso(x) {
+                            m.insert(format!("{c}_iso"), Value::String(iso));
+                        }
+                    }
+                    Value::from(x)
+                }
+                ValueRef::Real(x) => Value::from(x),
+                ValueRef::Text(t) => Value::String(String::from_utf8_lossy(t).into_owned()),
+                ValueRef::Blob(b) => Value::String(base64::engine::general_purpose::STANDARD.encode(b)),
+            };
+            m.insert(c.clone(), v);
+        }
+        serde_json::to_writer(&mut *out, &Value::Object(m))?;
+        out.write_all(b"\n")?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_rows_with_iso_times() {
+        let dir = crate::testdir::tempdir().unwrap();
+        let db = dir.path().join("History");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT, last_visit_time INTEGER, favicon BLOB);
+                 INSERT INTO urls VALUES(1,'https://a/','A',13408803687298281, x'0102');",
+            )
+            .unwrap();
+        }
+        let c = open(&db).unwrap();
+        assert_eq!(tables(&c).unwrap(), vec!["urls"]);
+        let mut buf = Vec::new();
+        assert_eq!(export_table(&c, "urls", &mut buf).unwrap(), 1);
+        let v: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(v["url"], "https://a/");
+        assert_eq!(v["last_visit_time_iso"], "2025-11-28T11:41:27.298281Z");
+        assert_eq!(v["favicon"], "AQI=");
+    }
+}
+}
+
+pub mod importer {
+//! Orchestrates one import: archive raw files, then decode each part per profile.
+//! A failure in one part is recorded in the manifest and never aborts the others.
+
+use crate::archive::{self, ArchivedFile, Status};
+use crate::profiles::{self, Profile};
+use crate::{bookmarks, history, saved_groups, session, tab_restore};
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+pub struct ImportOptions {
+    pub user_data: PathBuf,
+    pub out_root: PathBuf,
+    pub only_profiles: Vec<String>,
+    pub keep_page_state: bool,
+}
+
+#[derive(Serialize)]
+pub struct Manifest {
+    pub tool: &'static str,
+    pub version: &'static str,
+    pub created: String,
+    pub browser: &'static str,
+    /// Machine the import ran on; synced devices with this name are this computer's own synced copy.
+    pub host: String,
+    pub user_data: String,
+    pub local_state: ArchivedFile,
+    pub profiles: Vec<ProfileReport>,
+}
+
+#[derive(Serialize)]
+pub struct ProfileReport {
+    pub profile: Profile,
+    pub files: Vec<ArchivedFile>,
+    pub summary: serde_json::Map<String, Value>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p)?;
+    }
+    let mut w = BufWriter::new(File::create(path)?);
+    serde_json::to_writer_pretty(&mut w, v)?;
+    w.flush()?;
+    Ok(())
+}
+
+fn write_jsonl<T: Serialize>(path: &Path, items: impl IntoIterator<Item = T>) -> Result<usize> {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p)?;
+    }
+    let mut w = BufWriter::new(File::create(path)?);
+    let mut n = 0;
+    for it in items {
+        serde_json::to_writer(&mut w, &it)?;
+        w.write_all(b"\n")?;
+        n += 1;
+    }
+    w.flush()?;
+    Ok(n)
+}
+
+/// `Session_13440360558558714` -> 13440360558558714 (creation time) for ordering.
+fn file_stamp(rel: &str) -> i64 {
+    rel.rsplit('_').next().and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+pub fn host_name() -> String {
+    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default()
+}
+
+pub fn run(opts: &ImportOptions) -> Result<PathBuf> {
+    let stamp = chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
+    let snap = opts.out_root.join(&stamp);
+    let raw = snap.join("raw");
+    fs::create_dir_all(&raw).with_context(|| format!("create {}", raw.display()))?;
+
+    let local_state_file = archive::archive_file(&opts.user_data, "Local State", &raw);
+    let local_state: Option<Value> = fs::read(raw.join("Local State")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let mut profile_list = profiles::discover(&opts.user_data, local_state.as_ref());
+    if !opts.only_profiles.is_empty() {
+        profile_list.retain(|p| opts.only_profiles.iter().any(|o| o == &p.dir || Some(o) == p.name.as_ref()));
+    }
+
+    let mut reports = Vec::new();
+    for p in profile_list {
+        eprintln!("ownurls: importing profile {} ({})", p.dir, p.name.as_deref().unwrap_or("?"));
+        let report = import_profile(opts, &snap, &raw, p);
+        reports.push(report);
+    }
+
+    let manifest = Manifest {
+        tool: "ownurls",
+        version: crate::VERSION,
+        created: chrono::Utc::now().to_rfc3339(),
+        browser: "chrome",
+        host: host_name(),
+        user_data: opts.user_data.to_string_lossy().into_owned(),
+        local_state: local_state_file,
+        profiles: reports,
+    };
+    write_json(&snap.join("manifest.json"), &manifest)?;
+    Ok(snap)
+}
+
+fn import_profile(opts: &ImportOptions, snap: &Path, raw: &Path, profile: Profile) -> ProfileReport {
+    let mut r = ProfileReport { profile, files: Vec::new(), summary: Default::default(), warnings: Vec::new(), errors: Vec::new() };
+    let dir = r.profile.dir.clone();
+    let out = snap.join("profiles").join(&dir);
+    let _ = fs::create_dir_all(&out);
+    if !r.profile.exists_on_disk {
+        r.warnings.push("profile listed in Local State but directory is missing".into());
+    }
+    write_json(&out.join("profile.json"), &r.profile).unwrap_or_else(|e| r.errors.push(format!("profile.json: {e:#}")));
+
+    // 1. Raw archive first: everything below decodes from these copies.
+    for item in archive::PROFILE_ITEMS {
+        let rel_item = format!("{dir}/{item}");
+        let files = if item.ends_with("LevelDB") && opts.user_data.join(&rel_item).is_dir() {
+            let (files, attempts, stable) = archive::archive_dir_consistent(&opts.user_data, &rel_item, raw, 8);
+            if !stable {
+                r.warnings.push(format!("{rel_item} kept changing during {attempts} copy attempts; copy may be inconsistent"));
+            } else if attempts > 1 {
+                r.warnings.push(format!("{rel_item} copied consistently after {attempts} attempts"));
+            }
+            files
+        } else {
+            archive::expand(&opts.user_data, &rel_item).iter().map(|rel| archive::archive_file(&opts.user_data, rel, raw)).collect()
+        };
+        for f in files {
+            // LevelDB's LOCK file is always held by Chrome and carries no data.
+            if f.status == Status::Locked && !f.path.ends_with("/LOCK") {
+                r.warnings.push(format!("{} is locked by running Chrome; close Chrome (or use a shadow copy) to capture it", f.path));
+            }
+            r.files.push(f);
+        }
+    }
+    let copied = |r: &ProfileReport, prefix: &str| -> Vec<String> {
+        r.files.iter().filter(|f| f.status == Status::Copied && f.path.starts_with(prefix)).map(|f| f.path.clone()).collect()
+    };
+
+    // 2. Sessions (open windows, groups, tabs, navigation history).
+    let mut session_files = copied(&r, &format!("{dir}/Sessions/Session_"));
+    session_files.sort_by_key(|p| file_stamp(p));
+    let mut latest_session: Option<session::SessionSnapshot> = None;
+    let mut session_summaries = Vec::new();
+    for rel in &session_files {
+        let name = rel.rsplit('/').next().unwrap();
+        match fs::read(raw.join(rel)).map_err(anyhow::Error::from).and_then(|b| session::decode(rel, &b, opts.keep_page_state)) {
+            Ok(s) => {
+                session_summaries.push(json!({"file": rel, "counts": &s.counts, "unknown_commands": s.unknown_commands.len(), "decode_errors": s.decode_errors.len()}));
+                if let Err(e) = write_json(&out.join("sessions").join(format!("{name}.json")), &s) {
+                    r.errors.push(format!("{rel}: {e:#}"));
+                }
+                latest_session = Some(s);
+            }
+            Err(e) => r.errors.push(format!("{rel}: {e:#}")),
+        }
+    }
+    r.summary.insert("sessions".into(), Value::Array(session_summaries));
+    if let Some(s) = &latest_session {
+        let rows = s.windows.iter().flat_map(|w| {
+            w.tabs.iter().map(move |t| {
+                let group = t.group.as_ref().and_then(|g| w.tab_groups.iter().find(|x| &x.token == g));
+                json!({
+                    "session_file": s.source_file,
+                    "window_id": w.id,
+                    "tab_index": t.index_in_window,
+                    "pinned": t.pinned,
+                    "group_title": group.and_then(|g| g.title.clone()),
+                    "group_color": group.and_then(|g| g.color_name.clone()),
+                    "current_url": t.current_url(),
+                    "current_navigation_index": t.current_navigation_index,
+                    "last_active_time": t.last_active_time,
+                    "history": t.navigations.iter().map(|n| json!({"index": n.index, "time": n.timestamp, "url": n.url, "title": n.title})).collect::<Vec<_>>(),
+                })
+            })
+        });
+        match write_jsonl(&out.join("open_tabs.jsonl"), rows) {
+            Ok(n) => {
+                r.summary.insert("open_tabs_from".into(), json!(s.source_file));
+                r.summary.insert("open_tabs".into(), json!(n));
+            }
+            Err(e) => r.errors.push(format!("open_tabs.jsonl: {e:#}")),
+        }
+    }
+
+    // 3. Recently closed (Tabs_*).
+    let mut tab_files = copied(&r, &format!("{dir}/Sessions/Tabs_"));
+    tab_files.sort_by_key(|p| file_stamp(p));
+    let mut closed_summaries = Vec::new();
+    for rel in &tab_files {
+        let name = rel.rsplit('/').next().unwrap();
+        match fs::read(raw.join(rel)).map_err(anyhow::Error::from).and_then(|b| tab_restore::decode(rel, &b, opts.keep_page_state)) {
+            Ok(t) => {
+                closed_summaries.push(json!({"file": rel, "entries": t.entries.len(), "unknown_commands": t.unknown_commands.len(), "decode_errors": t.decode_errors.len()}));
+                if let Err(e) = write_json(&out.join("recently_closed").join(format!("{name}.json")), &t) {
+                    r.errors.push(format!("{rel}: {e:#}"));
+                }
+            }
+            Err(e) => r.errors.push(format!("{rel}: {e:#}")),
+        }
+    }
+    r.summary.insert("recently_closed".into(), Value::Array(closed_summaries));
+
+    // 4. Bookmarks.
+    let bm = format!("{dir}/Bookmarks");
+    if copied(&r, &bm).iter().any(|p| p == &bm) {
+        match fs::read(raw.join(&bm)).map_err(anyhow::Error::from).and_then(|b| bookmarks::parse(&b)) {
+            Ok(b) => {
+                let res = write_json(&out.join("bookmarks.json"), &b.tree).and_then(|_| write_jsonl(&out.join("bookmarks_flat.jsonl"), &b.flat));
+                match res {
+                    Ok(n) => {
+                        r.summary.insert("bookmarks".into(), json!({"urls": n, "folders": b.folders}));
+                    }
+                    Err(e) => r.errors.push(format!("bookmarks: {e:#}")),
+                }
+            }
+            Err(e) => r.errors.push(format!("bookmarks: {e:#}")),
+        }
+    }
+
+    // 5. Saved / closed tab groups.
+    let ldb = format!("{dir}/Sync Data/LevelDB");
+    if !copied(&r, &ldb).is_empty() {
+        let scratch = std::env::temp_dir().join(format!("ownurls-ldb-{}-{}", std::process::id(), dir.replace(' ', "_")));
+        let _ = fs::remove_dir_all(&scratch);
+        match saved_groups::read_leveldb(&raw.join(&ldb), &scratch) {
+            Ok(entries) => {
+                let sg = saved_groups::extract(&entries);
+                r.summary.insert(
+                    "saved_tab_groups".into(),
+                    json!({"groups": sg.groups.len(), "tabs": sg.groups.iter().map(|g| g.tabs.len()).sum::<usize>(), "orphan_tabs": sg.orphan_tabs.len()}),
+                );
+                write_json(&out.join("saved_tab_groups.json"), &sg).unwrap_or_else(|e| r.errors.push(format!("saved_tab_groups: {e:#}")));
+                // Other URL-bearing sync types (other devices' tabs, reading list, sent tabs), decoded schema-less.
+                let other = entries
+                    .iter()
+                    .filter(|(k, _)| ["sessions-dt-", "reading_list-dt-", "send_tab_to_self-dt-"].iter().any(|p| k.starts_with(p)))
+                    .map(|(k, v)| json!({"key": k, "decoded": crate::protobuf::decode_to_json(v)}));
+                match write_jsonl(&out.join("sync_url_entries.jsonl"), other) {
+                    Ok(n) => {
+                        r.summary.insert("sync_url_entries".into(), json!(n));
+                    }
+                    Err(e) => r.errors.push(format!("sync_url_entries: {e:#}")),
+                }
+            }
+            Err(e) => r.errors.push(format!("{ldb}: {e:#}")),
+        }
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    // 6. SQLite databases: every table as JSON lines (<prefix>_<table>.jsonl).
+    //    History: urls, visits, searches typed, downloads, segments, journeys/clusters, annotations...
+    for (file, prefix, skip) in [("History", "history", &[][..]), ("Shortcuts", "shortcuts", &[][..]), ("Top Sites", "topsites", &[][..]), ("Favicons", "favicons", &["favicon_bitmaps"][..])] {
+        let rel = format!("{dir}/{file}");
+        if !copied(&r, &rel).iter().any(|p| p == &rel) {
+            continue;
+        }
+        let res = (|| -> Result<Value> {
+            let conn = history::open(&raw.join(&rel))?;
+            let mut counts = serde_json::Map::new();
+            for table in history::tables(&conn)? {
+                if skip.contains(&table.as_str()) || table == "sqlite_sequence" {
+                    continue;
+                }
+                let mut w = BufWriter::new(File::create(out.join(format!("{prefix}_{table}.jsonl")))?);
+                counts.insert(table.clone(), json!(history::export_table(&conn, &table, &mut w)?));
+                w.flush()?;
+            }
+            Ok(Value::Object(counts))
+        })();
+        match res {
+            Ok(v) => {
+                r.summary.insert(prefix.into(), v);
+            }
+            Err(e) => r.errors.push(format!("{prefix}: {e:#}")),
+        }
+    }
+    r
+}
+}
+
+/// Self-cleaning temporary directory for tests (std-only replacement for the tempfile crate).
+#[cfg(test)]
+pub mod testdir {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub struct TempDir(PathBuf);
+
+    impl TempDir {
+        pub fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub fn tempdir() -> std::io::Result<TempDir> {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!("ownurls-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        std::fs::create_dir_all(&p)?;
+        Ok(TempDir(p))
+    }
+}
+
+pub mod space {
+//! A space: a folder that accumulates imported data sources and a derived, rebuildable index.
+//!
+//! ```text
+//! <space>/space.json
+//! <space>/sources/chrome/<stamp>/                 one Chrome import (raw files + decoded JSON)
+//! <space>/sources/session-buddy/<sha12>-<name>/   one Session Buddy backup, copied verbatim
+//! <space>/index.sqlite                            derived from sources/; `space reindex` rebuilds it
+//! ```
+//!
+//! Every source is kept byte-for-byte; the index is only a view. "Moments" are what was open at a
+//! point in time (Chrome session files, Session Buddy snapshots and collections) in one format.
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY, kind TEXT, label TEXT, imported_at TEXT, origin TEXT, sha256 TEXT, stats TEXT);
+CREATE TABLE IF NOT EXISTS moments(id INTEGER PRIMARY KEY, ext_id TEXT UNIQUE, source_id TEXT, source_kind TEXT, time TEXT, type TEXT, title TEXT, windows INTEGER, tabs INTEGER, data TEXT);
+CREATE INDEX IF NOT EXISTS moments_time ON moments(time);
+CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, source_id TEXT, source_kind TEXT, kind TEXT, url TEXT, title TEXT, time TEXT, first_seen TEXT, last_seen TEXT, seen INTEGER, context TEXT, moment_id INTEGER, data TEXT);
+CREATE INDEX IF NOT EXISTS items_url ON items(url);
+CREATE UNIQUE INDEX IF NOT EXISTS items_identical ON items(kind, url, title, coalesce(time, ''), context);
+CREATE INDEX IF NOT EXISTS items_kind_time ON items(kind, time);
+CREATE TABLE IF NOT EXISTS visits(profile TEXT, time INTEGER, url TEXT, title TEXT, transition INTEGER, device TEXT, source_id TEXT,
+  visit_id INTEGER, tab_id INTEGER, window_id INTEGER, foreground_ms INTEGER, response_code INTEGER, language TEXT, search_terms TEXT, alt_title TEXT, related_searches TEXT,
+  UNIQUE(profile, time, url));
+CREATE TABLE IF NOT EXISTS journeys(profile TEXT, cluster_id INTEGER, keywords TEXT, UNIQUE(profile, cluster_id));
+CREATE TABLE IF NOT EXISTS journey_visits(profile TEXT, cluster_id INTEGER, visit_id INTEGER, time INTEGER, url TEXT, display TEXT, engagement REAL, UNIQUE(profile, cluster_id, visit_id));
+CREATE INDEX IF NOT EXISTS visits_time ON visits(profile, time);
+CREATE INDEX IF NOT EXISTS visits_visit_id ON visits(profile, visit_id);
+CREATE INDEX IF NOT EXISTS visits_tab ON visits(profile, window_id, tab_id, time);
+CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(url, title, context, content='items', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
+"#;
+
+/// Moment model shared by every source.
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+pub struct MWindow {
+    pub id: String,
+    /// Window name set by the user (Chrome "Name window...", Session Buddy folder title).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub state: Option<String>,
+    pub groups: Vec<MGroup>,
+    pub tabs: Vec<MTab>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+pub struct MGroup {
+    pub id: String,
+    pub title: Option<String>,
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+pub struct MTab {
+    pub url: String,
+    pub title: String,
+    pub group: Option<String>,
+    pub pinned: bool,
+    pub active: bool,
+    /// Back/forward list when the source has it (Chrome); `current` marks the shown entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<MNav>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+pub struct MNav {
+    pub time: Option<String>,
+    pub url: String,
+    pub title: String,
+    pub current: bool,
+    /// Older entry rebuilt from the History visit graph (Chrome keeps only ~7 entries per tab on disk).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovered: bool,
+    #[serde(skip)]
+    pub raw_time: Option<i64>,
+}
+
+pub struct Space {
+    pub root: PathBuf,
+}
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn ms_to_iso(ms: i64) -> Option<String> {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+#[derive(Default, Debug, Serialize)]
+pub struct Stats {
+    pub moments: i64,
+    pub items: i64,
+    pub sources: i64,
+}
+
+struct ItemRow<'a> {
+    kind: &'a str,
+    url: &'a str,
+    title: &'a str,
+    time: Option<&'a str>,
+    context: &'a str,
+    moment: Option<i64>,
+    data: Option<String>,
+}
+
+fn insert_item(c: &Connection, source: &str, source_kind: &str, r: ItemRow) -> Result<()> {
+    if r.url.is_empty() {
+        return Ok(());
+    }
+    c.prepare_cached("INSERT OR IGNORE INTO items(source_id, source_kind, kind, url, title, time, first_seen, last_seen, seen, context, moment_id, data) VALUES(?1,?2,?3,?4,?5,?6,?6,?6,1,?7,?8,?9)")?
+        .execute(params![source, source_kind, r.kind, r.url, r.title, r.time, r.context, r.moment, r.data])?;
+    Ok(())
+}
+
+fn insert_moment(c: &Connection, ext_id: &str, source: &str, source_kind: &str, time: Option<&str>, ty: &str, title: &str, windows: &[MWindow]) -> Result<Option<i64>> {
+    let tabs: usize = windows.iter().map(|w| w.tabs.len()).sum();
+    let n = c
+        .prepare_cached("INSERT OR IGNORE INTO moments(ext_id, source_id, source_kind, time, type, title, windows, tabs, data) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")?
+        .execute(params![ext_id, source, source_kind, time, ty, title, windows.len() as i64, tabs as i64, serde_json::to_string(windows)?])?;
+    Ok((n == 1).then(|| c.last_insert_rowid()))
+}
+
+// ---------- Session Buddy (nxs.json.v2) ----------
+
+#[derive(Deserialize)]
+struct SbFile {
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    collections: Vec<SbCollection>,
+    #[serde(default)]
+    history: Vec<SbSnapshot>,
+}
+
+#[derive(Deserialize)]
+struct SbCollection {
+    id: String,
+    created: i64,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    folders: Vec<SbWindow>,
+}
+
+#[derive(Deserialize)]
+struct SbSnapshot {
+    id: Value,
+    created: i64,
+    #[serde(rename = "type", default)]
+    ty: Option<String>,
+    #[serde(default)]
+    windows: Vec<SbWindow>,
+}
+
+#[derive(Deserialize)]
+struct SbWindow {
+    #[serde(default)]
+    id: Value,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default, alias = "links")]
+    tabs: Vec<SbTab>,
+}
+
+#[derive(Deserialize)]
+struct SbTab {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(rename = "groupId", default)]
+    group_id: Option<i64>,
+    #[serde(default)]
+    active: Option<bool>,
+    #[serde(default)]
+    pinned: Option<bool>,
+}
+
+fn id_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn sb_windows(ws: &[SbWindow]) -> Vec<MWindow> {
+    ws.iter()
+        .map(|w| {
+            let mut groups: Vec<MGroup> = Vec::new();
+            let tabs = w
+                .tabs
+                .iter()
+                .map(|t| {
+                    let group = t.group_id.filter(|g| *g >= 0).map(|g| g.to_string());
+                    if let Some(g) = &group {
+                        if !groups.iter().any(|x| &x.id == g) {
+                            groups.push(MGroup { id: g.clone(), title: None, color: None });
+                        }
+                    }
+                    MTab {
+                        url: t.url.clone().unwrap_or_default(),
+                        title: t.title.clone().unwrap_or_default(),
+                        group,
+                        pinned: t.pinned.unwrap_or(false),
+                        active: t.active.unwrap_or(false),
+                        history: Vec::new(),
+                    }
+                })
+                .collect();
+            MWindow { id: id_str(&w.id), name: w.title.clone().filter(|t| !t.is_empty()), state: w.state.clone(), groups, tabs }
+        })
+        .collect()
+}
+
+fn read_sb(path: &Path) -> Result<SbFile> {
+    let f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let sb: SbFile = serde_json::from_reader(std::io::BufReader::new(f)).with_context(|| format!("parse {}", path.display()))?;
+    if sb.format.as_deref().is_some_and(|f| !f.starts_with("nxs.json")) {
+        bail!("{}: unsupported format {:?}", path.display(), sb.format);
+    }
+    Ok(sb)
+}
+
+// ---------- Space ----------
+
+impl Space {
+    pub fn create(root: &Path, name: Option<&str>) -> Result<Space> {
+        if root.join("space.json").exists() {
+            bail!("{} is already a space", root.display());
+        }
+        fs::create_dir_all(root.join("sources"))?;
+        let name = name.map(str::to_string).unwrap_or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("space".into()));
+        fs::write(root.join("space.json"), serde_json::to_string_pretty(&json!({"name": name, "created": now(), "format": "ownurls.space.v1"}))?)?;
+        let s = Space { root: root.to_path_buf() };
+        s.connect()?;
+        Ok(s)
+    }
+
+    pub fn open(root: &Path) -> Result<Space> {
+        if !root.join("space.json").is_file() {
+            bail!("{} is not a space; create it with `ownurls space create {}`", root.display(), root.display());
+        }
+        Ok(Space { root: root.to_path_buf() })
+    }
+
+    pub fn name(&self) -> String {
+        fs::read(self.root.join("space.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["name"].as_str().map(str::to_string))
+            .unwrap_or_default()
+    }
+
+    pub fn index_path(&self) -> PathBuf {
+        self.root.join("index.sqlite")
+    }
+
+    pub fn connect(&self) -> Result<Connection> {
+        let c = Connection::open(self.index_path())?;
+        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        c.execute_batch(SCHEMA)?;
+        Ok(c)
+    }
+
+    pub fn chrome_root(&self) -> PathBuf {
+        self.root.join("sources").join("chrome")
+    }
+
+    fn sb_root(&self) -> PathBuf {
+        self.root.join("sources").join("session-buddy")
+    }
+
+    /// Copy a Session Buddy backup into the space (skipped when an identical copy exists) and index it.
+    pub fn add_session_buddy(&self, file: &Path) -> Result<(String, bool, Value)> {
+        let tmp = self.sb_root().join(format!(".incoming-{}", std::process::id()));
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("backup.json".into());
+        let (_, sha) = crate::archive::copy_hash(file, &tmp.join(&name)).with_context(|| format!("copy {}", file.display()))?;
+        let dir = self.sb_root().join(format!("{}-{}", &sha[..12], name.trim_end_matches(".json")));
+        let id = format!("session-buddy/{}", dir.file_name().unwrap().to_string_lossy());
+        if dir.exists() {
+            fs::remove_dir_all(&tmp)?;
+            return Ok((id, false, json!({})));
+        }
+        fs::rename(&tmp, &dir)?;
+        let meta = json!({"kind": "session-buddy", "file": name, "sha256": sha, "origin": file.to_string_lossy(), "imported_at": now()});
+        fs::write(dir.join("source.json"), serde_json::to_string_pretty(&meta)?)?;
+        let mut c = self.connect()?;
+        let stats = index_sb(&mut c, &id, &dir)?;
+        rebuild_seen(&mut c)?;
+        Ok((id, true, stats))
+    }
+
+    /// Index a Chrome snapshot directory already written under `sources/chrome/`.
+    pub fn add_chrome(&self, snapshot: &Path) -> Result<Value> {
+        let id = format!("chrome/{}", snapshot.file_name().unwrap().to_string_lossy());
+        let mut c = self.connect()?;
+        let stats = index_chrome(&mut c, &id, snapshot)?;
+        rebuild_seen(&mut c)?;
+        Ok(stats)
+    }
+
+    /// Drop the index and rebuild it from `sources/`.
+    pub fn reindex(&self) -> Result<Stats> {
+        let _ = fs::remove_file(self.index_path());
+        let _ = fs::remove_file(self.root.join("index.sqlite-wal"));
+        let _ = fs::remove_file(self.root.join("index.sqlite-shm"));
+        let mut c = self.connect()?;
+        let dirs = |root: PathBuf| -> Vec<PathBuf> {
+            let mut v: Vec<PathBuf> = fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            v.sort();
+            v
+        };
+        for d in dirs(self.chrome_root()) {
+            eprintln!("ownurls: indexing {}", d.display());
+            index_chrome(&mut c, &format!("chrome/{}", d.file_name().unwrap().to_string_lossy()), &d)?;
+        }
+        for d in dirs(self.sb_root()) {
+            if d.join("source.json").is_file() {
+                eprintln!("ownurls: indexing {}", d.display());
+                index_sb(&mut c, &format!("session-buddy/{}", d.file_name().unwrap().to_string_lossy()), &d)?;
+            }
+        }
+        rebuild_seen(&mut c)?;
+        self.stats()
+    }
+
+    pub fn stats(&self) -> Result<Stats> {
+        let c = self.connect()?;
+        let n = |sql: &str| -> Result<i64> { Ok(c.query_row(sql, [], |r| r.get(0))?) };
+        Ok(Stats { moments: n("SELECT count(*) FROM moments")?, items: n("SELECT count(*) FROM items")?, sources: n("SELECT count(*) FROM sources")? })
+    }
+
+    /// Prove a Session Buddy file can be deleted: an archived copy re-hashes to the same sha256, and
+    /// every collection, snapshot, window and tab of the file is present in the index.
+    pub fn verify_session_buddy(&self, file: &Path) -> Result<Value> {
+        let (size, sha) = hash_file(file)?;
+        let mut copy = None;
+        for e in fs::read_dir(self.sb_root()).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with(&sha[..12]) {
+                let meta: Value = serde_json::from_slice(&fs::read(e.path().join("source.json"))?)?;
+                let archived = e.path().join(meta["file"].as_str().unwrap_or_default());
+                let (asize, asha) = hash_file(&archived)?;
+                copy = Some(json!({"path": archived.to_string_lossy(), "size": asize, "sha256": asha, "identical": asha == sha && asize == size}));
+            }
+        }
+        let identical = copy.as_ref().is_some_and(|c| c["identical"] == true);
+        let sb = read_sb(file)?;
+        let c = self.connect()?;
+        let mut missing: Vec<String> = Vec::new();
+        let mut check = |ext: String, windows: Vec<MWindow>| -> Result<()> {
+            let row: Option<String> = c.query_row("SELECT data FROM moments WHERE ext_id=?1", [&ext], |r| r.get(0)).optional()?;
+            match row {
+                None => missing.push(format!("{ext}: not in index")),
+                Some(data) => {
+                    let stored: Vec<MWindow> = serde_json::from_str(&data)?;
+                    let key = |ws: &[MWindow]| ws.iter().flat_map(|w| w.tabs.iter().map(|t| (t.url.clone(), t.title.clone(), t.group.clone(), t.pinned, t.active))).collect::<Vec<_>>();
+                    if stored.len() != windows.len() || key(&stored) != key(&windows) {
+                        missing.push(format!("{ext}: windows/tabs differ from index"));
+                    }
+                }
+            }
+            Ok(())
+        };
+        for col in &sb.collections {
+            check(format!("sb-collection:{}", col.id), sb_windows(&col.folders))?;
+        }
+        for s in &sb.history {
+            check(format!("sb-snapshot:{}", id_str(&s.id)), sb_windows(&s.windows))?;
+        }
+        let tabs: usize = sb.collections.iter().flat_map(|c| &c.folders).chain(sb.history.iter().flat_map(|s| &s.windows)).map(|w| w.tabs.len()).sum();
+        Ok(json!({
+            "file": file.to_string_lossy(), "size": size, "sha256": sha,
+            "archived_copy": copy,
+            "collections": sb.collections.len(), "snapshots": sb.history.len(), "tabs": tabs,
+            "content_missing": missing,
+            "safe_to_delete": identical && missing.is_empty(),
+        }))
+    }
+}
+
+fn hash_file(path: &Path) -> Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut n = 0u64;
+    loop {
+        let k = f.read(&mut buf)?;
+        if k == 0 {
+            break;
+        }
+        h.update(&buf[..k]);
+        n += k as u64;
+    }
+    Ok((n, hex::encode(h.finalize())))
+}
+
+fn index_sb(c: &mut Connection, id: &str, dir: &Path) -> Result<Value> {
+    let meta: Value = serde_json::from_slice(&fs::read(dir.join("source.json"))?)?;
+    let file = dir.join(meta["file"].as_str().unwrap_or_default());
+    let sb = read_sb(&file)?;
+    let tx = c.transaction()?;
+    let (mut new_moments, mut dup_moments, mut links) = (0, 0, 0);
+    for col in &sb.collections {
+        let windows = sb_windows(&col.folders);
+        let time = ms_to_iso(col.created);
+        let title = col.title.clone().unwrap_or_else(|| "(untitled collection)".into());
+        match insert_moment(&tx, &format!("sb-collection:{}", col.id), id, "session-buddy", time.as_deref(), "collection", &title, &windows)? {
+            Some(mid) => {
+                new_moments += 1;
+                for (wi, w) in windows.iter().enumerate() {
+                    for t in &w.tabs {
+                        let ctx = format!("collection {title} · window {}", wi + 1);
+                        insert_item(&tx, id, "session-buddy", ItemRow { kind: "collection_link", url: &t.url, title: &t.title, time: time.as_deref(), context: &ctx, moment: Some(mid), data: None })?;
+                        links += 1;
+                    }
+                }
+            }
+            None => dup_moments += 1,
+        }
+    }
+    for s in &sb.history {
+        let windows = sb_windows(&s.windows);
+        let ty = format!("snapshot-{}", s.ty.clone().unwrap_or_default().trim_start_matches("snapshot-"));
+        let title = format!("{} windows, {} tabs", windows.len(), windows.iter().map(|w| w.tabs.len()).sum::<usize>());
+        match insert_moment(&tx, &format!("sb-snapshot:{}", id_str(&s.id)), id, "session-buddy", ms_to_iso(s.created).as_deref(), &ty, &title, &windows)? {
+            Some(_) => new_moments += 1,
+            None => dup_moments += 1,
+        }
+    }
+    let stats = json!({"collections": sb.collections.len(), "snapshots": sb.history.len(), "new_moments": new_moments, "already_present": dup_moments, "collection_links": links});
+    tx.execute(
+        "INSERT OR REPLACE INTO sources(id, kind, label, imported_at, origin, sha256, stats) VALUES(?1,'session-buddy',?2,?3,?4,?5,?6)",
+        params![id, meta["file"].as_str(), meta["imported_at"].as_str(), meta["origin"].as_str(), meta["sha256"].as_str(), stats.to_string()],
+    )?;
+    tx.commit()?;
+    Ok(stats)
+}
+
+fn read_json(p: &Path) -> Option<Value> {
+    fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+fn read_jsonl(p: &Path) -> Vec<Value> {
+    fs::read_to_string(p).map(|s| s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default()
+}
+
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v.get(k).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Navigation list of a decoded tab -> moment history, marking the current entry.
+/// The profile's History visit graph, used to rebuild back-history Chrome no longer keeps on disk.
+/// Each visit points to the visit it came from (`from_visit`, or `opener_visit` for e.g. autoplay).
+pub struct HistoryChains {
+    /// visit id -> (url id, visit time, parent visit id)
+    visits: HashMap<i64, (i64, i64, i64)>,
+    /// url -> visits as (time, visit id)
+    by_url: HashMap<String, Vec<(i64, i64)>>,
+    /// url id -> (url, title)
+    urls: HashMap<i64, (String, String)>,
+}
+
+impl HistoryChains {
+    pub fn load(pdir: &Path) -> Option<Self> {
+        let visits_path = pdir.join("history_visits.jsonl");
+        if !visits_path.is_file() {
+            return None;
+        }
+        let mut urls = HashMap::new();
+        for u in read_jsonl(&pdir.join("history_urls.jsonl")) {
+            if let Some(id) = u["id"].as_i64() {
+                urls.insert(id, (s(&u, "url").to_string(), s(&u, "title").to_string()));
+            }
+        }
+        let rows = read_jsonl(&visits_path);
+        // Visits synced from another device keep that device's ids: (originator guid, originator visit id) -> local id.
+        let mut by_origin: HashMap<(String, i64), i64> = HashMap::new();
+        for v in &rows {
+            if let (Some(g), Some(o), Some(id)) = (v["originator_cache_guid"].as_str().filter(|g| !g.is_empty()), v["originator_visit_id"].as_i64().filter(|o| *o != 0), v["id"].as_i64()) {
+                by_origin.insert((g.to_string(), o), id);
+            }
+        }
+        let nz = |v: &Value, k: &str| v[k].as_i64().filter(|p| *p != 0);
+        let mut visits = HashMap::new();
+        let mut by_url: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+        for v in &rows {
+            let (Some(id), Some(url), Some(time)) = (v["id"].as_i64(), v["url"].as_i64(), v["visit_time"].as_i64()) else { continue };
+            let origin = |k: &str| nz(v, k).and_then(|o| by_origin.get(&(s(v, "originator_cache_guid").to_string(), o)).copied());
+            let parent = nz(v, "from_visit").or(nz(v, "opener_visit")).or_else(|| origin("originator_from_visit")).or_else(|| origin("originator_opener_visit")).unwrap_or(0);
+            visits.insert(id, (url, time, parent));
+            if let Some((u, _)) = urls.get(&url) {
+                by_url.entry(u.clone()).or_default().push((time, id));
+            }
+        }
+        Some(Self { visits, by_url, urls })
+    }
+
+    /// Visit of `url` closest to `time` (within 5 s).
+    fn find(&self, url: &str, time: i64) -> Option<i64> {
+        self.by_url.get(url)?.iter().filter(|(t, _)| (t - time).abs() <= 5_000_000).min_by_key(|(t, _)| (t - time).abs()).map(|(_, id)| *id)
+    }
+
+    /// Prepend older entries reachable from the oldest persisted entry that has a matching visit.
+    pub fn extend(&self, history: &mut Vec<MNav>) {
+        let Some(anchor) = history.iter().find_map(|n| n.raw_time.and_then(|t| self.find(&n.url, t))) else { return };
+        let mut older = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut cur = self.visits.get(&anchor).map(|v| v.2).unwrap_or(0);
+        // Follow the chain to its start: every recorded ancestor visit is kept (the set guards against loops).
+        while cur != 0 && seen.insert(cur) {
+            let Some(&(url_id, time, parent)) = self.visits.get(&cur) else { break };
+            let (url, title) = self.urls.get(&url_id).cloned().unwrap_or_default();
+            let dup = history.iter().any(|n| n.url == url && n.raw_time.is_some_and(|t| (t - time).abs() <= 2_000_000));
+            if !dup {
+                older.push(MNav { time: crate::time::webkit_micros_to_iso(time), url, title, current: false, recovered: true, raw_time: Some(time) });
+            }
+            cur = parent;
+        }
+        older.reverse();
+        older.append(history);
+        *history = older;
+    }
+}
+
+fn chrome_history(tab: &Value) -> Vec<MNav> {
+    let cur = tab["current_navigation_index"].as_i64();
+    tab["navigations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|n| MNav {
+            time: n["timestamp"].as_str().map(str::to_string),
+            url: s(n, "url").into(),
+            title: s(n, "title").into(),
+            current: n["index"].as_i64() == cur,
+            recovered: false,
+            raw_time: n["timestamp_raw"].as_i64(),
+        })
+        .collect()
+}
+
+/// Decoded `sessions/Session_*.json` -> moment windows, plus the latest tab activity time.
+pub fn chrome_session_windows(sess: &Value, chains: Option<&HistoryChains>) -> (Vec<MWindow>, Option<String>) {
+    let mut latest: Option<String> = None;
+    let mut windows = Vec::new();
+    for w in sess["windows"].as_array().into_iter().flatten() {
+        let groups: Vec<MGroup> = w["tab_groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|g| MGroup { id: s(g, "token").into(), title: g["title"].as_str().map(str::to_string), color: g["color_name"].as_str().map(str::to_string) })
+            .collect();
+        let selected = w["selected_tab_index"].as_i64();
+        let mut tabs = Vec::new();
+        for (ti, t) in w["tabs"].as_array().into_iter().flatten().enumerate() {
+            let mut history = chrome_history(t);
+            if let Some(ch) = chains {
+                ch.extend(&mut history);
+            }
+            let cur = history.iter().find(|n| n.current).or(history.last()).cloned().unwrap_or_default();
+            if let Some(la) = t["last_active_time"].as_str() {
+                if latest.as_deref().is_none_or(|l| la > l) {
+                    latest = Some(la.to_string());
+                }
+            }
+            tabs.push(MTab { url: cur.url, title: cur.title, group: t["group"].as_str().map(str::to_string), pinned: t["pinned"].as_bool().unwrap_or(false), active: selected == Some(ti as i64), history });
+        }
+        let name = w["user_title"].as_str().filter(|t| !t.is_empty()).map(str::to_string);
+        windows.push(MWindow { id: w["id"].to_string(), name, state: None, groups, tabs });
+    }
+    (windows, latest)
+}
+
+pub struct SyncDevice {
+    pub tag: String,
+    pub name: String,
+    pub device_type: String,
+    pub modified: Option<String>,
+    pub windows: Vec<MWindow>,
+    /// Tab records no window references any more (Chrome keeps a pool of them).
+    pub unreferenced_tabs: usize,
+}
+
+fn arr(v: &Value) -> Vec<&Value> {
+    match v {
+        Value::Array(a) => a.iter().collect(),
+        Value::Null => Vec::new(),
+        other => vec![other],
+    }
+}
+
+fn sync_tab(t: &Value, chains: Option<&HistoryChains>) -> MTab {
+    let cur = t["4"].as_i64();
+    let history: Vec<MNav> = arr(&t["7"])
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| MNav {
+            time: n["15"].as_i64().and_then(crate::time::webkit_micros_to_iso).or_else(|| n["9"].as_i64().and_then(ms_to_iso)),
+            url: s(n, "2").into(),
+            title: s(n, "4").into(),
+            current: cur == Some(i as i64),
+            recovered: false,
+            raw_time: n["15"].as_i64(),
+        })
+        .collect();
+    let mut history = history;
+    if let Some(ch) = chains {
+        ch.extend(&mut history);
+    }
+    let c = history.iter().find(|n| n.current).or(history.last()).cloned().unwrap_or_default();
+    MTab { url: c.url, title: c.title, group: None, pinned: t["5"].as_u64() == Some(1), active: false, history }
+}
+
+/// Other devices from the profile's synced `sessions` entries (SessionSpecifics, decoded schema-less):
+/// header = {1: tag, 2: {2: windows[{1: id, 4: tab ids}], 3: client name, 4: device type, 6: modified ms}},
+/// tab = {1: tag, 3: {1: tab id, 2: window id, 4: current nav, 5: pinned, 7: navs[{2: url, 4: title, 15: webkit time}]}}.
+pub fn sync_devices(pdir: &Path, chains: Option<&HistoryChains>) -> Vec<SyncDevice> {
+    let rows = read_jsonl(&pdir.join("sync_url_entries.jsonl"));
+    let mut tabs: HashMap<(String, i64), &Value> = HashMap::new();
+    for r in rows.iter().filter(|r| s(r, "key").starts_with("sessions-dt")) {
+        let d = &r["decoded"];
+        if let (Some(tag), Some(id)) = (d["1"].as_str(), d["3"]["1"].as_i64()) {
+            tabs.insert((tag.to_string(), id), &d["3"]);
+        }
+    }
+    let kind = |n: i64| ["unknown", "windows", "mac", "linux", "chromeos", "other", "phone", "tablet"].get(n as usize).unwrap_or(&"unknown").to_string();
+    let mut out = Vec::new();
+    for r in rows.iter().filter(|r| s(r, "key").starts_with("sessions-dt")) {
+        let d = &r["decoded"];
+        let h = &d["2"];
+        if !h.is_object() {
+            continue;
+        }
+        let tag = s(d, "1").to_string();
+        let mut used = std::collections::HashSet::new();
+        let windows: Vec<MWindow> = arr(&h["2"])
+            .into_iter()
+            .map(|w| {
+                let tabs_of: Vec<MTab> = arr(&w["4"])
+                    .into_iter()
+                    .filter_map(|tid| tid.as_i64())
+                    .filter_map(|tid| {
+                        used.insert(tid);
+                        tabs.get(&(tag.clone(), tid)).map(|t| sync_tab(t, chains))
+                    })
+                    .collect();
+                MWindow { id: w["1"].to_string(), name: None, state: None, groups: Vec::new(), tabs: tabs_of }
+            })
+            .collect();
+        // Tab records the window list does not reference (phones keep many): shown, never dropped.
+        let mut loose: Vec<MTab> = tabs.iter().filter(|((t, id), _)| t == &tag && !used.contains(id)).map(|(_, t)| sync_tab(t, chains)).collect();
+        let unreferenced_tabs = loose.len();
+        let mut windows = windows;
+        if !loose.is_empty() {
+            let last = |t: &MTab| t.history.iter().filter_map(|n| n.time.clone()).max().unwrap_or_default();
+            loose.sort_by_key(|t| std::cmp::Reverse(last(t)));
+            windows.push(MWindow { id: "unreferenced".into(), name: None, state: Some("tab records not in the device's window list (older or closed tabs)".into()), groups: Vec::new(), tabs: loose });
+        }
+        out.push(SyncDevice { name: s(h, "3").to_string(), device_type: kind(h["4"].as_i64().unwrap_or(0)), modified: h["6"].as_i64().and_then(ms_to_iso), tag, windows, unreferenced_tabs });
+    }
+    out
+}
+
+pub struct Extra {
+    pub kind: &'static str,
+    pub url: String,
+    pub title: String,
+    pub time: Option<String>,
+    pub context: String,
+    /// Details shown as the entry's history (e.g. one row per search engine used for a term).
+    pub details: Vec<(String, String, Option<String>)>,
+}
+
+/// Searches typed, downloads, omnibox shortcuts and top sites of one profile, newest first per kind.
+pub fn profile_extras(pdir: &Path) -> Vec<Extra> {
+    let mut out = Vec::new();
+    let urls: HashMap<i64, Value> = read_jsonl(&pdir.join("history_urls.jsonl")).into_iter().filter_map(|u| Some((u["id"].as_i64()?, u))).collect();
+    // One entry per normalized term; every engine/url it was searched on becomes a detail row.
+    let mut by_term: Vec<(String, Extra)> = Vec::new();
+    for k in read_jsonl(&pdir.join("history_keyword_search_terms.jsonl")) {
+        let u = k["url_id"].as_i64().and_then(|id| urls.get(&id));
+        let url = u.map(|u| s(u, "url").to_string()).unwrap_or_default();
+        let time = u.and_then(|u| u["last_visit_time_iso"].as_str().map(str::to_string));
+        let engine = url.split('/').nth(2).unwrap_or("").to_string();
+        let key = s(&k, "normalized_term").to_string();
+        let detail = (format!("{engine} · engine #{}", k["keyword_id"]), url.clone(), time.clone());
+        match by_term.iter_mut().find(|(t, _)| *t == key) {
+            Some((_, e)) => {
+                e.details.push(detail);
+                if time > e.time {
+                    e.time = time;
+                    e.url = url;
+                }
+            }
+            None => by_term.push((key, Extra { kind: "search", url, title: s(&k, "term").to_string(), time, context: String::new(), details: vec![detail] })),
+        }
+    }
+    let mut searches: Vec<Extra> = by_term
+        .into_iter()
+        .map(|(_, mut e)| {
+            let mut engines: Vec<String> = e.details.iter().map(|d| d.0.split(" · ").next().unwrap_or("").to_string()).collect();
+            engines.dedup();
+            e.context = format!("searched on {}", engines.join(", "));
+            e
+        })
+        .collect();
+    searches.sort_by(|a, b| b.time.cmp(&a.time));
+    out.extend(searches);
+    let mut chains: HashMap<i64, Vec<String>> = HashMap::new();
+    for c in read_jsonl(&pdir.join("history_downloads_url_chains.jsonl")) {
+        if let Some(id) = c["id"].as_i64() {
+            chains.entry(id).or_default().push(s(&c, "url").to_string());
+        }
+    }
+    let mut downloads: Vec<Extra> = read_jsonl(&pdir.join("history_downloads.jsonl"))
+        .iter()
+        .map(|d| {
+            let target = s(d, "target_path");
+            let file = target.rsplit(['\\', '/']).next().unwrap_or(target).to_string();
+            let url = chains.get(&d["id"].as_i64().unwrap_or(-1)).and_then(|c| c.last().cloned()).unwrap_or_else(|| s(d, "tab_url").to_string());
+            let size = d["total_bytes"].as_i64().map(|b| format!("{:.1} MB", b as f64 / 1e6)).unwrap_or_default();
+            let title = if file.is_empty() { format!("(not saved) {}", url.rsplit('/').find(|p| !p.is_empty()).unwrap_or(&url)) } else { file };
+            Extra { kind: "download", url, title, time: d["start_time_iso"].as_str().map(str::to_string), context: format!("download {size} → {target} · from {}", s(d, "tab_url")), details: Vec::new() }
+        })
+        .collect();
+    downloads.sort_by(|a, b| b.time.cmp(&a.time));
+    out.extend(downloads);
+    let mut shortcuts: Vec<Extra> = read_jsonl(&pdir.join("shortcuts_omni_box_shortcuts.jsonl"))
+        .iter()
+        .map(|x| Extra {
+            kind: "shortcut",
+            url: s(x, "url").to_string(),
+            title: format!("“{}” → {}", s(x, "text"), s(x, "contents")),
+            time: x["last_access_time_iso"].as_str().map(str::to_string),
+            context: format!("omnibox shortcut · {} hits", x["number_of_hits"]),
+            details: Vec::new(),
+        })
+        .collect();
+    shortcuts.sort_by(|a, b| b.time.cmp(&a.time));
+    out.extend(shortcuts);
+    let mut tops: Vec<Value> = read_jsonl(&pdir.join("topsites_top_sites.jsonl"));
+    tops.sort_by_key(|t| t["url_rank"].as_i64().unwrap_or(i64::MAX));
+    out.extend(tops.iter().map(|t| Extra { kind: "top_site", url: s(t, "url").to_string(), title: s(t, "title").to_string(), time: None, context: format!("top site #{}", t["url_rank"]), details: Vec::new() }));
+    out
+}
+
+fn index_chrome(c: &mut Connection, id: &str, snap: &Path) -> Result<Value> {
+    let tx = c.transaction()?;
+    let (mut moments, mut navs, mut other) = (0, 0, 0);
+    for pdir in fs::read_dir(snap.join("profiles")).into_iter().flatten().flatten() {
+        let pdir = pdir.path();
+        let profile_dir = pdir.file_name().unwrap().to_string_lossy().into_owned();
+        let pname = read_json(&pdir.join("profile.json")).and_then(|p| p["name"].as_str().map(str::to_string)).unwrap_or(profile_dir.clone());
+        let chains = HistoryChains::load(&pdir);
+        // Session files -> moments (+ navigation items with their own timestamps).
+        let mut files: Vec<PathBuf> = fs::read_dir(pdir.join("sessions")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        files.sort();
+        for f in files {
+            let Some(sess) = read_json(&f) else { continue };
+            let fname = f.file_stem().unwrap().to_string_lossy().into_owned();
+            let (windows, latest) = chrome_session_windows(&sess, chains.as_ref());
+            for (wi, w) in windows.iter().enumerate() {
+                for t in &w.tabs {
+                    let gtitle = t.group.as_ref().and_then(|g| w.groups.iter().find(|x| &x.id == g)).and_then(|g| g.title.clone());
+                    let ctx = format!("{pname} · window {} · {}", wi + 1, gtitle.map(|g| format!("group {g}")).unwrap_or("no group".into()));
+                    for n in &t.history {
+                        insert_item(&tx, id, "chrome", ItemRow { kind: "navigation", url: &n.url, title: &n.title, time: n.time.as_deref(), context: &ctx, moment: None, data: None })?;
+                        navs += 1;
+                    }
+                }
+            }
+            let stamp = fname.rsplit('_').next().and_then(|x| x.parse::<i64>().ok()).and_then(crate::time::webkit_micros_to_iso);
+            let time = latest.or(stamp);
+            let title = format!("{pname}: {} windows, {} tabs", windows.len(), windows.iter().map(|w| w.tabs.len()).sum::<usize>());
+            if insert_moment(&tx, &format!("chrome:{profile_dir}:{fname}"), id, "chrome", time.as_deref(), "chrome-session", &title, &windows)?.is_some() {
+                moments += 1;
+            }
+        }
+        // Every History visit, kept across imports (Chrome deletes visits older than 90 days).
+        {
+            let devices: HashMap<String, String> = sync_devices(&pdir, None).into_iter().map(|d| (d.tag, d.name)).collect();
+            let urls: HashMap<i64, (String, String)> =
+                read_jsonl(&pdir.join("history_urls.jsonl")).iter().filter_map(|u| Some((u["id"].as_i64()?, (s(u, "url").to_string(), s(u, "title").to_string())))).collect();
+            let by_visit = |file: &str| -> HashMap<i64, Value> { read_jsonl(&pdir.join(file)).into_iter().filter_map(|r| Some((r["visit_id"].as_i64()?, r))).collect() };
+            let content = by_visit("history_content_annotations.jsonl");
+            let context = by_visit("history_context_annotations.jsonl");
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO visits(profile, time, url, title, transition, device, source_id, visit_id, tab_id, window_id, foreground_ms, response_code, language, search_terms, alt_title, related_searches)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+                 ON CONFLICT(profile, time, url) DO UPDATE SET
+                   visit_id = coalesce(visit_id, excluded.visit_id), tab_id = coalesce(tab_id, excluded.tab_id), window_id = coalesce(window_id, excluded.window_id),
+                   foreground_ms = coalesce(foreground_ms, excluded.foreground_ms), response_code = coalesce(response_code, excluded.response_code),
+                   language = coalesce(language, excluded.language), search_terms = coalesce(search_terms, excluded.search_terms),
+                   alt_title = coalesce(alt_title, excluded.alt_title), related_searches = coalesce(related_searches, excluded.related_searches)",
+            )?;
+            let nonempty = |v: Option<&Value>, k: &str| v.and_then(|x| x[k].as_str()).filter(|x| !x.is_empty()).map(str::to_string);
+            for v in read_jsonl(&pdir.join("history_visits.jsonl")) {
+                let (Some(t), Some((url, title))) = (v["visit_time"].as_i64(), v["url"].as_i64().and_then(|u| urls.get(&u))) else { continue };
+                let guid = s(&v, "originator_cache_guid");
+                let device = if guid.is_empty() { "This computer".to_string() } else { devices.get(guid).cloned().unwrap_or(format!("device {guid}")) };
+                let vid = v["id"].as_i64();
+                let (cn, cx) = (vid.and_then(|i| content.get(&i)), vid.and_then(|i| context.get(&i)));
+                let pos = |k: &str| cx.and_then(|x| x[k].as_i64()).filter(|n| *n > 0);
+                ins.execute(params![
+                    profile_dir, t, url, title, v["transition"].as_i64(), device, id, vid,
+                    pos("tab_id"), pos("window_id"), pos("total_foreground_duration").map(|us| us / 1000), pos("response_code"),
+                    nonempty(cn, "page_language"), nonempty(cn, "search_terms"), nonempty(cn, "alternative_title"), nonempty(cn, "related_searches")
+                ])?;
+                other += 1;
+            }
+            // Journeys (Chrome's topic clusters of visits), kept across imports like visits.
+            let times: HashMap<i64, i64> = read_jsonl(&pdir.join("history_visits.jsonl")).iter().filter_map(|v| Some((v["id"].as_i64()?, v["visit_time"].as_i64()?))).collect();
+            let mut kw: HashMap<i64, Vec<(f64, String)>> = HashMap::new();
+            for k in read_jsonl(&pdir.join("history_cluster_keywords.jsonl")) {
+                if let Some(cid) = k["cluster_id"].as_i64() {
+                    kw.entry(cid).or_default().push((k["score"].as_f64().unwrap_or(0.0), s(&k, "keyword").to_string()));
+                }
+            }
+            let mut jins = tx.prepare_cached("INSERT OR IGNORE INTO journeys(profile, cluster_id, keywords) VALUES(?1,?2,?3)")?;
+            for c in read_jsonl(&pdir.join("history_clusters.jsonl")) {
+                let Some(cid) = c["cluster_id"].as_i64() else { continue };
+                let mut k = kw.remove(&cid).unwrap_or_default();
+                k.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let label = s(&c, "label");
+                let words = if label.is_empty() { k.iter().take(4).map(|x| x.1.clone()).collect::<Vec<_>>().join(", ") } else { label.to_string() };
+                jins.execute(params![profile_dir, cid, words])?;
+            }
+            let mut jv = tx.prepare_cached("INSERT OR IGNORE INTO journey_visits(profile, cluster_id, visit_id, time, url, display, engagement) VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
+            for r in read_jsonl(&pdir.join("history_clusters_and_visits.jsonl")) {
+                let (Some(cid), Some(vid)) = (r["cluster_id"].as_i64(), r["visit_id"].as_i64()) else { continue };
+                jv.execute(params![profile_dir, cid, vid, times.get(&vid), s(&r, "normalized_url"), s(&r, "url_for_display"), r["engagement_score"].as_f64()])?;
+            }
+        }
+        // Other devices synced to this profile -> one moment per device state.
+        for d in sync_devices(&pdir, chains.as_ref()) {
+            let title = format!("{pname} · {}: {} windows, {} tabs", d.name, d.windows.len(), d.windows.iter().map(|w| w.tabs.len()).sum::<usize>());
+            let ext = format!("chrome-sync:{profile_dir}:{}:{}", d.tag, d.modified.clone().unwrap_or_default());
+            if insert_moment(&tx, &ext, id, "chrome", d.modified.as_deref(), "chrome-synced-device", &title, &d.windows)?.is_some() {
+                moments += 1;
+            }
+        }
+        // Recently closed.
+        for f in fs::read_dir(pdir.join("recently_closed")).into_iter().flatten().flatten() {
+            let Some(rc) = read_json(&f.path()) else { continue };
+            for e in rc["entries"].as_array().into_iter().flatten() {
+                let tabs: Vec<&Value> = if e["kind"] == "tab" { vec![e] } else { e["tabs"].as_array().into_iter().flatten().collect() };
+                for t in tabs {
+                    let mut h = chrome_history(t);
+                    if let Some(ch) = chains.as_ref() {
+                        ch.extend(&mut h);
+                    }
+                    if let Some(n) = h.iter().find(|n| n.current).or(h.last()) {
+                        let ctx = format!("{pname} · recently closed {}", e["kind"].as_str().unwrap_or(""));
+                        let data = serde_json::to_string(&h).ok();
+                        insert_item(&tx, id, "chrome", ItemRow { kind: "closed_tab", url: &n.url, title: &n.title, time: t["closed_at"].as_str().or(e["closed_at"].as_str()), context: &ctx, moment: None, data })?;
+                        other += 1;
+                    }
+                }
+            }
+        }
+        // Saved / closed tab groups.
+        if let Some(sg) = read_json(&pdir.join("saved_tab_groups.json")) {
+            for g in sg["groups"].as_array().into_iter().flatten() {
+                for t in g["tabs"].as_array().into_iter().flatten() {
+                    let ctx = format!("{pname} · saved group {}", s(g, "title"));
+                    insert_item(&tx, id, "chrome", ItemRow { kind: "saved_group_tab", url: s(t, "url"), title: s(t, "title"), time: t["updated"].as_str(), context: &ctx, moment: None, data: None })?;
+                    other += 1;
+                }
+            }
+        }
+        for b in read_jsonl(&pdir.join("bookmarks_flat.jsonl")) {
+            let path: Vec<&str> = b["path"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let ctx = format!("{pname} · bookmarks {}", path.join(" / "));
+            insert_item(&tx, id, "chrome", ItemRow { kind: "bookmark", url: s(&b, "url"), title: s(&b, "name"), time: b["date_added"].as_str(), context: &ctx, moment: None, data: None })?;
+            other += 1;
+        }
+        for e in profile_extras(&pdir) {
+            let ctx = format!("{pname} · {}", e.context);
+            insert_item(&tx, id, "chrome", ItemRow { kind: e.kind, url: &e.url, title: &e.title, time: e.time.as_deref(), context: &ctx, moment: None, data: None })?;
+            other += 1;
+        }
+        for h in read_jsonl(&pdir.join("history_urls.jsonl")) {
+            let ctx = format!("{pname} · history · {} visits", h["visit_count"]);
+            insert_item(&tx, id, "chrome", ItemRow { kind: "history", url: s(&h, "url"), title: s(&h, "title"), time: h["last_visit_time_iso"].as_str(), context: &ctx, moment: None, data: None })?;
+            other += 1;
+        }
+    }
+    let stats = json!({"new_moments": moments, "navigations": navs, "other_items": other});
+    tx.execute(
+        "INSERT OR REPLACE INTO sources(id, kind, label, imported_at, origin, sha256, stats) VALUES(?1,'chrome',?1,?2,?3,NULL,?4)",
+        params![id, now(), snap.to_string_lossy(), stats.to_string()],
+    )?;
+    tx.commit()?;
+    Ok(stats)
+}
+
+/// Recompute `seen` items: one per URL across every moment, with first/last time and count.
+fn rebuild_seen(c: &mut Connection) -> Result<()> {
+    struct Agg {
+        title: String,
+        first: String,
+        last: String,
+        count: i64,
+        last_moment: i64,
+        context: String,
+    }
+    let mut agg: HashMap<String, Agg> = HashMap::new();
+    {
+        let mut st = c.prepare("SELECT id, time, title, data FROM moments WHERE type != 'collection' ORDER BY time")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let (mid, time, mtitle, data): (i64, Option<String>, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+            let time = time.unwrap_or_default();
+            let windows: Vec<MWindow> = serde_json::from_str(&data)?;
+            let mut once = std::collections::HashSet::new();
+            for t in windows.iter().flat_map(|w| &w.tabs) {
+                if t.url.is_empty() || !once.insert(t.url.clone()) {
+                    continue;
+                }
+                let e = agg.entry(t.url.clone()).or_insert(Agg { title: String::new(), first: time.clone(), last: time.clone(), count: 0, last_moment: mid, context: String::new() });
+                e.count += 1;
+                e.last = time.clone();
+                e.last_moment = mid;
+                e.context = format!("open in {}", mtitle);
+                if !t.title.is_empty() {
+                    e.title = t.title.clone();
+                }
+            }
+        }
+    }
+    let tx = c.transaction()?;
+    tx.execute("DELETE FROM items WHERE kind='seen'", [])?;
+    {
+        let mut ins = tx.prepare("INSERT INTO items(source_id, source_kind, kind, url, title, time, first_seen, last_seen, seen, context, moment_id) VALUES('*','*','seen',?1,?2,?4,?3,?4,?5,?6,?7)")?;
+        for (url, a) in &agg {
+            ins.execute(params![url, a.title, a.first, a.last, a.count, format!("seen in {} moments · last {}", a.count, a.context), a.last_moment])?;
+        }
+    }
+    tx.execute("INSERT INTO items_fts(items_fts) VALUES('rebuild')", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+// ---------- Queries used by the server ----------
+
+/// Turn user text into an FTS5 query: every word must match as a prefix.
+pub fn fts_query(q: &str) -> String {
+    q.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| format!("\"{w}\"*"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn search(c: &Connection, q: &str, kind: &str, source_kind: &str, sort: &str, limit: i64, offset: i64) -> Result<Value> {
+    let fts = fts_query(q);
+    let base = if fts.is_empty() {
+        "SELECT i.*, 0.0 AS r FROM items i".to_string()
+    } else {
+        "SELECT i.*, bm25(items_fts) AS r FROM items_fts JOIN items i ON i.id = items_fts.rowid WHERE items_fts MATCH ?1".to_string()
+    };
+    let filter = "(?2 = '' OR kind = ?2) AND (?3 = '' OR source_kind = ?3 OR source_kind = '*')";
+    let order = if sort == "time" || fts.is_empty() { "t DESC" } else { "r ASC" };
+    let sql = format!(
+        "WITH m AS MATERIALIZED ({base}) SELECT kind, url, max(title), max(coalesce(last_seen, time)) AS t, min(coalesce(first_seen, time)), sum(seen), count(*), max(context), min(r) AS r, max(moment_id)
+         FROM m WHERE {filter} GROUP BY kind, url ORDER BY {order} LIMIT ?4 OFFSET ?5"
+    );
+    let mut st = c.prepare(&sql)?;
+    let rows: Vec<Value> = st
+        .query_map(params![fts, kind, source_kind, limit, offset], |r| {
+            Ok(json!({"kind": r.get::<_, String>(0)?, "url": r.get::<_, String>(1)?, "title": r.get::<_, Option<String>>(2)?,
+                "last": r.get::<_, Option<String>>(3)?, "first": r.get::<_, Option<String>>(4)?, "seen": r.get::<_, Option<i64>>(5)?,
+                "rows": r.get::<_, i64>(6)?, "context": r.get::<_, Option<String>>(7)?, "moment": r.get::<_, Option<i64>>(9)?}))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let facet_sql = format!("WITH m AS MATERIALIZED ({base}) SELECT kind, count(DISTINCT url) FROM m WHERE (?3 = '' OR source_kind = ?3 OR source_kind = '*') AND (?2 = '' OR 1) GROUP BY kind");
+    let mut fst = c.prepare(&facet_sql)?;
+    let facets: serde_json::Map<String, Value> =
+        fst.query_map(params![fts, "", source_kind], |r| Ok((r.get::<_, String>(0)?, json!(r.get::<_, i64>(1)?))))?.collect::<rusqlite::Result<_>>()?;
+    Ok(json!({"results": rows, "facets": facets}))
+}
+
+pub fn url_detail(c: &Connection, url: &str) -> Result<Value> {
+    let mut st = c.prepare("SELECT source_id, source_kind, kind, title, time, first_seen, last_seen, seen, context, moment_id, data FROM items WHERE url = ?1 ORDER BY coalesce(time, last_seen) DESC LIMIT 500")?;
+    let rows: Vec<Value> = st
+        .query_map([url], |r| {
+            Ok(json!({"source": r.get::<_, String>(0)?, "source_kind": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?, "title": r.get::<_, Option<String>>(3)?,
+                "time": r.get::<_, Option<String>>(4)?, "first": r.get::<_, Option<String>>(5)?, "last": r.get::<_, Option<String>>(6)?, "seen": r.get::<_, Option<i64>>(7)?,
+                "context": r.get::<_, Option<String>>(8)?, "moment": r.get::<_, Option<i64>>(9)?,
+                "data": r.get::<_, Option<String>>(10)?.and_then(|d| serde_json::from_str::<Value>(&d).ok())}))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let like = format!("%{}%", url.replace('%', ""));
+    let mut ms = c.prepare("SELECT id, time, type, title FROM moments WHERE type != 'collection' AND instr(data, ?1) > 0 ORDER BY time")?;
+    let needle = format!("\"url\":{}", serde_json::to_string(url)?);
+    let moments: Vec<Value> = ms
+        .query_map([needle], |r| Ok(json!({"id": r.get::<_, i64>(0)?, "time": r.get::<_, Option<String>>(1)?, "type": r.get::<_, String>(2)?, "title": r.get::<_, String>(3)?})))?
+        .collect::<rusqlite::Result<_>>()?;
+    let _ = like;
+    Ok(json!({"url": url, "rows": rows, "moments": moments}))
+}
+
+pub fn moments(c: &Connection, source_kind: &str, ty: &str, limit: i64, offset: i64) -> Result<Value> {
+    let mut st = c.prepare(
+        "SELECT id, time, type, title, source_kind, source_id, windows, tabs FROM moments WHERE (?1 = '' OR source_kind = ?1) AND (?2 = '' OR type = ?2) ORDER BY time DESC LIMIT ?3 OFFSET ?4",
+    )?;
+    let rows: Vec<Value> = st
+        .query_map(params![source_kind, ty, limit, offset], |r| {
+            Ok(json!({"id": r.get::<_, i64>(0)?, "time": r.get::<_, Option<String>>(1)?, "type": r.get::<_, String>(2)?, "title": r.get::<_, String>(3)?,
+                "source_kind": r.get::<_, String>(4)?, "source": r.get::<_, String>(5)?, "windows": r.get::<_, i64>(6)?, "tabs": r.get::<_, i64>(7)?}))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let total: i64 = c.query_row("SELECT count(*) FROM moments WHERE (?1 = '' OR source_kind = ?1) AND (?2 = '' OR type = ?2)", params![source_kind, ty], |r| r.get(0))?;
+    let mut tst = c.prepare("SELECT type, count(*) FROM moments GROUP BY type")?;
+    let types: serde_json::Map<String, Value> = tst.query_map([], |r| Ok((r.get::<_, String>(0)?, json!(r.get::<_, i64>(1)?))))?.collect::<rusqlite::Result<_>>()?;
+    Ok(json!({"moments": rows, "total": total, "types": types}))
+}
+
+pub fn moment(c: &Connection, id: i64) -> Result<Value> {
+    let (time, ty, title, sk, src, data): (Option<String>, String, String, String, String, String) =
+        c.query_row("SELECT time, type, title, source_kind, source_id, data FROM moments WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+    let near = |cmp: &str, ord: &str| -> Result<Option<i64>> {
+        Ok(c.query_row(&format!("SELECT id FROM moments WHERE type = ?2 AND source_kind = ?3 AND (time {cmp} ?1 OR (time = ?1 AND id {cmp} ?4)) ORDER BY time {ord}, id {ord} LIMIT 1"), params![time, ty, sk, id], |r| r.get(0)).optional()?)
+    };
+    Ok(json!({"id": id, "time": time, "type": ty, "title": title, "source_kind": sk, "source": src, "prev": near("<", "DESC")?, "next": near(">", "ASC")?, "windows": serde_json::from_str::<Value>(&data)?}))
+}
+
+impl Space {
+    /// Newest Chrome import in the space.
+    pub fn latest_chrome(&self) -> Option<PathBuf> {
+        let mut v: Vec<PathBuf> = fs::read_dir(self.chrome_root()).ok()?.flatten().map(|e| e.path()).filter(|p| p.join("manifest.json").is_file()).collect();
+        v.sort();
+        v.pop()
+    }
+}
+
+fn latest_session(pdir: &Path) -> Option<(String, Value)> {
+    let mut files: Vec<PathBuf> = fs::read_dir(pdir.join("sessions")).ok()?.flatten().map(|e| e.path()).collect();
+    files.sort();
+    let f = files.pop()?;
+    Some((f.file_stem()?.to_string_lossy().into_owned(), read_json(&f)?))
+}
+
+fn latest_closed(pdir: &Path) -> Option<Value> {
+    let mut files: Vec<PathBuf> = fs::read_dir(pdir.join("recently_closed")).ok()?.flatten().map(|e| e.path()).collect();
+    files.sort();
+    read_json(&files.pop()?)
+}
+
+/// Saved-group colors use the sync enum, where 0 is "unspecified" and grey is 1
+/// (one more than the session file's local color ids).
+pub fn sync_color_name(c: u64) -> String {
+    ["unspecified", "grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"].get(c as usize).map(|s| s.to_string()).unwrap_or(format!("color_{c}"))
+}
+
+/// Tree node: k = kind, n = name, u = url, t = time, m = meta, c = children.
+fn node(k: &str, n: impl Into<String>) -> serde_json::Map<String, Value> {
+    let mut o = serde_json::Map::new();
+    o.insert("k".into(), json!(k));
+    o.insert("n".into(), json!(n.into()));
+    o
+}
+
+fn with(mut o: serde_json::Map<String, Value>, key: &str, v: Value) -> serde_json::Map<String, Value> {
+    if !v.is_null() && v != json!("") {
+        o.insert(key.into(), v);
+    }
+    o
+}
+
+fn tab_node(t: &MTab, kind: &str) -> Value {
+    let mut o = with(with(node(kind, if t.title.is_empty() { t.url.clone() } else { t.title.clone() }), "u", json!(t.url)), "m", json!([t.pinned.then_some("pinned"), t.active.then_some("active")].into_iter().flatten().collect::<Vec<_>>().join(" ")));
+    let last = t.history.iter().find(|n| n.current).and_then(|n| n.time.clone());
+    o = with(o, "t", json!(last));
+    if t.history.len() > 1 {
+        let navs: Vec<Value> = t
+            .history
+            .iter()
+            .map(|n| Value::Object(with(with(with(node("nav", if n.title.is_empty() { n.url.clone() } else { n.title.clone() }), "u", json!(n.url)), "t", json!(n.time)), "m", json!(if n.current { "current" } else if n.recovered { "from History" } else { "" }))))
+            .collect();
+        o.insert("c".into(), Value::Array(navs));
+    }
+    Value::Object(o)
+}
+
+/// Windows -> groups -> tabs; `open_saved` labels groups that are the open copy of a saved group.
+fn windows_nodes(windows: &[MWindow], open_label: impl Fn(&MGroup) -> String) -> Vec<Value> {
+    windows
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let mut children: Vec<Value> = Vec::new();
+            let mut i_tab = 0;
+            while i_tab < w.tabs.len() {
+                let t = &w.tabs[i_tab];
+                match &t.group {
+                    None => {
+                        children.push(tab_node(t, "tab"));
+                        i_tab += 1;
+                    }
+                    Some(gid) => {
+                        let g = w.groups.iter().find(|g| &g.id == gid).cloned().unwrap_or(MGroup { id: gid.clone(), ..Default::default() });
+                        let mut tabs = Vec::new();
+                        while i_tab < w.tabs.len() && w.tabs[i_tab].group.as_ref() == Some(gid) {
+                            tabs.push(tab_node(&w.tabs[i_tab], "tab"));
+                            i_tab += 1;
+                        }
+                        let meta = format!("{} · {} tabs{}", g.color.clone().unwrap_or_default(), tabs.len(), open_label(&g));
+                        let mut o = with(node("group", g.title.clone().unwrap_or(format!("group {gid}"))), "m", json!(meta));
+                        o.insert("c".into(), Value::Array(tabs));
+                        children.push(Value::Object(o));
+                    }
+                }
+            }
+            // When a window has groups, its ungrouped tabs go under one "no group" sibling so every
+            // child of the window is a group; it sits where the first ungrouped tab was.
+            if children.iter().any(|c| c["k"] == "group") && children.iter().any(|c| c["k"] == "tab") {
+                let first = children.iter().position(|c| c["k"] == "tab").unwrap();
+                let (loose, mut rest): (Vec<Value>, Vec<Value>) = children.into_iter().partition(|c| c["k"] == "tab");
+                let n = loose.len();
+                rest.insert(first.min(rest.len()), container("nogroup", "no group", format!("{n} tabs"), loose));
+                children = rest;
+            }
+            let name = match (&w.name, w.id.as_str()) {
+                (_, "unreferenced") => "Tabs not in a window list".to_string(),
+                (Some(n), _) => format!("{n} (Window {})", i + 1),
+                (None, _) => format!("Window {}", i + 1),
+            };
+            let mut o = with(node("window", name), "m", json!(format!("{} tabs{}", w.tabs.len(), w.state.as_ref().map(|s| format!(" · {s}")).unwrap_or_default())));
+            o.insert("c".into(), Value::Array(children));
+            Value::Object(o)
+        })
+        .collect()
+}
+
+fn container(k: &str, n: impl Into<String>, meta: String, children: Vec<Value>) -> Value {
+    let mut o = with(node(k, n), "m", json!(meta));
+    o.insert("c".into(), Value::Array(children));
+    Value::Object(o)
+}
+
+fn bookmark_nodes(n: &Value) -> Value {
+    if let Some(u) = n["url"].as_str() {
+        return Value::Object(with(with(node("bookmark", n["name"].as_str().unwrap_or(u)), "u", json!(u)), "t", n["date_added_iso"].clone()));
+    }
+    let ch: Vec<Value> = n["children"].as_array().into_iter().flatten().map(bookmark_nodes).collect();
+    let count = ch.len();
+    container("folder", n["name"].as_str().unwrap_or(""), format!("{count} items"), ch)
+}
+
+/// The whole space as one tree, for browsing and searching in the UI.
+pub fn full_tree(space: &Space, c: &Connection) -> Result<Value> {
+    let started = std::time::Instant::now();
+    let mut lap = std::time::Instant::now();
+    let mut timing = |what: &str| {
+        eprintln!("ownurls: tree {what}: {:.2}s", lap.elapsed().as_secs_f64());
+        lap = std::time::Instant::now();
+    };
+    let mut roots = Vec::new();
+    if let Some(snap) = space.latest_chrome() {
+        let host = read_json(&snap.join("manifest.json")).and_then(|m| m["host"].as_str().map(str::to_string)).unwrap_or_else(crate::importer::host_name);
+        let mut dirs: Vec<PathBuf> = fs::read_dir(snap.join("profiles"))?.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for pdir in dirs {
+            let dir = pdir.file_name().unwrap().to_string_lossy().into_owned();
+            let p = read_json(&pdir.join("profile.json")).unwrap_or(Value::Null);
+            let mut kids = Vec::new();
+            let chains = HistoryChains::load(&pdir);
+            // Which saved groups are open right now, and where.
+            let mut open: HashMap<String, String> = HashMap::new();
+            if let Some((file, sess)) = latest_session(&pdir) {
+                let (ws, latest) = chrome_session_windows(&sess, chains.as_ref());
+                for (wi, w) in sess["windows"].as_array().into_iter().flatten().enumerate() {
+                    for g in w["tab_groups"].as_array().into_iter().flatten() {
+                        if let Some(guid) = g["saved_guid"].as_str() {
+                            open.insert(guid.to_string(), format!("Window {}", wi + 1));
+                        }
+                    }
+                }
+                let saved_of: HashMap<String, String> = sess["windows"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|w| w["tab_groups"].as_array().into_iter().flatten())
+                    .filter_map(|g| Some((g["token"].as_str()?.to_string(), g["saved_guid"].as_str()?.to_string())))
+                    .collect();
+                let label = |g: &MGroup| if saved_of.contains_key(&g.id) { " · open, saved".to_string() } else { " · open".to_string() };
+                let meta = format!("{} windows · {} tabs · {} · {}", ws.len(), count_tabs(&ws), latest.map(|t| t[..16].replace('T', " ")).unwrap_or_default(), file);
+                let local = if host.is_empty() { "This computer".to_string() } else { format!("This computer · {host}") };
+                kids.push(container("device", local, meta, windows_nodes(&ws, label)));
+            }
+            for d in sync_devices(&pdir, chains.as_ref()) {
+                let meta = format!("{} · synced · {} windows · {} tabs · {}", d.device_type, d.windows.len(), count_tabs(&d.windows), d.modified.clone().unwrap_or_default().get(..16).unwrap_or("").replace('T', " "));
+                let name = if !host.is_empty() && d.name.eq_ignore_ascii_case(&host) { format!("{} · this computer as stored in Google Sync (last updated {})", d.name, d.modified.clone().unwrap_or_default().get(..10).unwrap_or("?")) } else { d.name.clone() };
+                kids.push(container("device", name, meta, windows_nodes(&d.windows, |_| String::new())));
+            }
+            if let Some(sg) = read_json(&pdir.join("saved_tab_groups.json")) {
+                let dev_names: HashMap<String, String> = sync_devices(&pdir, None)
+                    .into_iter()
+                    .map(|d| { let n = if !host.is_empty() && d.name.eq_ignore_ascii_case(&host) { format!("This computer ({})", d.name) } else { d.name }; (d.tag, n) })
+                    .collect();
+                // SavedTabGroupSpecifics may be wrapped (field 2) next to local data (field 3).
+                let spec = |g: &Value| -> Value { let d = &g["decoded"]; if d["2"]["1"].is_string() { d["2"].clone() } else { d.clone() } };
+                let by = |sp: &Value, f: &str| sp["6"][f]["1"]["1"].as_str().map(|t| dev_names.get(t).cloned().unwrap_or(t.to_string()));
+                let mut sorted: Vec<&Value> = sg["groups"].as_array().into_iter().flatten().collect();
+                sorted.sort_by_key(|g| spec(g)["4"]["4"].as_i64().unwrap_or(i64::MAX));
+                let groups: Vec<Value> = sorted
+                    .into_iter()
+                    .map(|g| {
+                        let sp = spec(g);
+                        let who = match (by(&sp, "1"), by(&sp, "2")) {
+                            (Some(a), Some(b)) if a == b => format!(" · by {a}"),
+                            (a, b) => format!("{}{}", a.map(|a| format!(" · created on {a}")).unwrap_or_default(), b.map(|b| format!(" · updated on {b}")).unwrap_or_default()),
+                        };
+                        let pos = sp["4"]["4"].as_i64().map(|p| format!(" · position {p}")).unwrap_or_default();
+                        let status = match g["guid"].as_str().and_then(|id| open.get(id)) {
+                            Some(w) => format!("open in This computer · {w}"),
+                            None => "closed".to_string(),
+                        };
+                        let tabs: Vec<Value> = g["tabs"].as_array().into_iter().flatten().map(|t| Value::Object(with(with(node("tab", t["title"].as_str().unwrap_or("")), "u", t["url"].clone()), "t", t["updated"].clone()))).collect();
+                        let meta = format!("{} · {status} · {} tabs · created {} · updated {}{who}{pos}", g["color"].as_u64().map(sync_color_name).unwrap_or_default(), tabs.len(), g["created"].as_str().unwrap_or("").get(..10).unwrap_or(""), g["updated"].as_str().unwrap_or("").get(..10).unwrap_or(""));
+                        container("saved_group", g["title"].as_str().unwrap_or("(untitled)"), meta, tabs)
+                    })
+                    .collect();
+                if !groups.is_empty() {
+                    let open_n = sg["groups"].as_array().into_iter().flatten().filter(|g| g["guid"].as_str().is_some_and(|id| open.contains_key(id))).count();
+                    kids.push(container("saved_groups", "Saved tab groups", format!("{} groups · {open_n} open · {} closed", groups.len(), groups.len() - open_n), groups));
+                }
+            }
+            if let Some(b) = read_json(&pdir.join("bookmarks.json")) {
+                let roots_b: Vec<Value> = b["roots"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, v)| v.is_object())
+                    .map(|(k, v)| {
+                        let mut n = bookmark_nodes(v);
+                        if v["name"].as_str().is_none_or(str::is_empty) {
+                            n["n"] = json!(k);
+                        }
+                        n
+                    })
+                    .collect();
+                let total = read_jsonl(&pdir.join("bookmarks_flat.jsonl")).len();
+                if total > 0 {
+                    kids.push(container("bookmarks", "Bookmarks", format!("{total} urls"), roots_b));
+                }
+            }
+            if let Some(rc) = latest_closed(&pdir) {
+                let entries: Vec<Value> = rc["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|e| {
+                        let tabs: Vec<&Value> = if e["kind"] == "tab" { vec![e] } else { e["tabs"].as_array().into_iter().flatten().collect() };
+                        let closed = e["closed_at"].as_str().or(tabs.first().and_then(|t| t["closed_at"].as_str())).unwrap_or("");
+                        let tab_nodes: Vec<Value> = tabs
+                            .iter()
+                            .map(|t| {
+                                let mut h = chrome_history(t);
+                                if let Some(ch) = chains.as_ref() {
+                                    ch.extend(&mut h);
+                                }
+                                let cur = h.iter().find(|n| n.current).or(h.last()).cloned().unwrap_or_default();
+                                tab_node(&MTab { url: cur.url, title: cur.title, history: h, ..Default::default() }, "tab")
+                            })
+                            .collect();
+                        container("closed", format!("closed {} {}", e["kind"].as_str().unwrap_or(""), closed.get(..16).unwrap_or("").replace('T', " ")), format!("{} tabs", tab_nodes.len()), tab_nodes)
+                    })
+                    .collect();
+                if !entries.is_empty() {
+                    kids.push(container("recently_closed", "Recently closed", format!("{} entries", entries.len()), entries));
+                }
+            }
+            timing(&format!("{dir} devices, saved groups, bookmarks, recently closed"));
+            if let Some(h) = history_node(c, &dir)? {
+                kids.push(h);
+            }
+            timing(&format!("{dir} history"));
+            if let Some(h) = history_tabs_node(c, &dir)? {
+                kids.push(h);
+            }
+            timing(&format!("{dir} tabs from history"));
+            if let Some(h) = journeys_node(c, &dir)? {
+                kids.push(h);
+            }
+            timing(&format!("{dir} journeys"));
+            let extras = profile_extras(&pdir);
+            for (kind, title) in [("search", "Searches typed"), ("download", "Downloads"), ("shortcut", "Omnibox shortcuts"), ("top_site", "Top sites")] {
+                let nodes: Vec<Value> = extras
+                    .iter()
+                    .filter(|e| e.kind == kind)
+                    .map(|e| {
+                        let mut o = with(with(with(node(kind, e.title.clone()), "u", json!(e.url)), "t", json!(e.time)), "m", json!(e.context));
+                        if e.details.len() > 1 {
+                            let d: Vec<Value> = e.details.iter().map(|(label, u, t)| Value::Object(with(with(node("nav", label.clone()), "u", json!(u)), "t", json!(t)))).collect();
+                            o.insert("c".into(), Value::Array(d));
+                        }
+                        Value::Object(o)
+                    })
+                    .collect();
+                if !nodes.is_empty() {
+                    let n = nodes.len();
+                    kids.push(container(&format!("{kind}s"), title, format!("{n} entries"), nodes));
+                }
+            }
+            if kids.is_empty() {
+                continue;
+            }
+            let name = format!("{}{}", p["name"].as_str().unwrap_or(&dir), p["user_name"].as_str().filter(|u| !u.is_empty()).map(|u| format!(" · {u}")).unwrap_or_default());
+            roots.push(container("profile", name, format!("Chrome profile {dir}"), kids));
+        }
+    }
+    // Session Buddy: latest snapshot + saved collections.
+    let latest: Option<(Option<String>, String)> =
+        c.query_row("SELECT time, data FROM moments WHERE source_kind='session-buddy' AND type LIKE 'snapshot-%' ORDER BY time DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    if let Some((time, data)) = latest {
+        let ws: Vec<MWindow> = serde_json::from_str(&data)?;
+        let mut kids = vec![container("device", format!("Latest snapshot {}", time.clone().unwrap_or_default().get(..16).unwrap_or("").replace('T', " ")), format!("{} windows · {} tabs", ws.len(), count_tabs(&ws)), windows_nodes(&ws, |_| String::new()))];
+        let mut st = c.prepare("SELECT time, title, data FROM moments WHERE type='collection' ORDER BY time DESC")?;
+        let cols: Vec<Value> = st
+            .query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+            .filter_map(|r| r.ok())
+            .map(|(t, title, data)| {
+                let ws: Vec<MWindow> = serde_json::from_str(&data).unwrap_or_default();
+                container("collection", title, format!("{} · {} windows · {} tabs", t.unwrap_or_default().get(..10).unwrap_or(""), ws.len(), count_tabs(&ws)), windows_nodes(&ws, |_| String::new()))
+            })
+            .collect();
+        let n = cols.len();
+        kids.push(container("collections", "Saved collections", format!("{n} collections"), cols));
+        roots.push(container("profile", "Session Buddy", "backups".into(), kids));
+    }
+    timing("session buddy");
+    eprintln!("ownurls: tree built in {:.2}s", started.elapsed().as_secs_f64());
+    Ok(json!({"source": space.latest_chrome().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()), "roots": roots}))
+}
+
+/// Columns read by `visit_meta`, in order.
+const VISIT_META_SQL: &str = "transition, language, foreground_ms, response_code, search_terms, alt_title, tab_id";
+
+/// Short annotation line for a visit: transition · language · foreground time · response · search · tab.
+fn visit_meta(r: &rusqlite::Row, at: usize) -> rusqlite::Result<String> {
+    let mut parts = Vec::new();
+    if let Some(tr) = r.get::<_, Option<i64>>(at)? {
+        parts.push(crate::navigation::transition_name(tr as u32));
+    }
+    if let Some(l) = r.get::<_, Option<String>>(at + 1)? {
+        parts.push(format!("lang {l}"));
+    }
+    if let Some(ms) = r.get::<_, Option<i64>>(at + 2)? {
+        let s = ms / 1000;
+        parts.push(if s >= 60 { format!("{}m{:02}s in front", s / 60, s % 60) } else { format!("{s}s in front") });
+    }
+    if let Some(code) = r.get::<_, Option<i64>>(at + 3)? {
+        if code != 200 {
+            parts.push(format!("HTTP {code}"));
+        }
+    }
+    if let Some(q) = r.get::<_, Option<String>>(at + 4)? {
+        parts.push(format!("search “{q}”"));
+    }
+    if let Some(a) = r.get::<_, Option<String>>(at + 5)? {
+        parts.push(format!("alt title “{a}”"));
+    }
+    if let Some(tab) = r.get::<_, Option<i64>>(at + 6)? {
+        parts.push(format!("tab {tab}"));
+    }
+    Ok(parts.join(" · "))
+}
+
+fn iso_day(t: i64) -> String {
+    crate::time::webkit_micros_to_iso(t).unwrap_or_default().get(..16).unwrap_or("").replace('T', " ")
+}
+
+/// Every tab seen in History (context annotations carry tab and window ids), with its full visit
+/// sequence: Tabs from History > window > tab > visits. Includes tabs that are closed now.
+fn history_tabs_node(c: &Connection, profile: &str) -> Result<Option<Value>> {
+    let mut st = c.prepare(&format!("SELECT window_id, tab_id, time, url, title, {VISIT_META_SQL} FROM visits WHERE profile = ?1 AND tab_id IS NOT NULL ORDER BY window_id, tab_id, time"))?;
+    let rows: Vec<(i64, i64, i64, String, String, String)> =
+        st.query_map([profile], |r| Ok((r.get::<_, Option<i64>>(0)?.unwrap_or(0), r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, visit_meta(r, 5)?)))?.collect::<rusqlite::Result<_>>()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut windows: Vec<(i64, Value)> = Vec::new();
+    let (mut i, mut tab_total) = (0, 0);
+    while i < rows.len() {
+        let w = rows[i].0;
+        let mut tabs: Vec<(i64, Value)> = Vec::new();
+        let (mut w_first, mut w_last) = (i64::MAX, 0);
+        while i < rows.len() && rows[i].0 == w {
+            let t = rows[i].1;
+            let start = i;
+            while i < rows.len() && rows[i].0 == w && rows[i].1 == t {
+                i += 1;
+            }
+            let visits = &rows[start..i];
+            let last = visits.last().unwrap();
+            let navs: Vec<Value> = visits
+                .iter()
+                .map(|v| {
+                    let label = if v.4.is_empty() { v.3.clone() } else { v.4.clone() };
+                    let m = if std::ptr::eq(v, last) { format!("last · {}", v.5) } else { v.5.clone() };
+                    Value::Object(with(with(with(node("nav", label), "u", json!(v.3)), "t", json!(crate::time::webkit_micros_to_iso(v.2))), "m", json!(m)))
+                })
+                .collect();
+            let label = if last.4.is_empty() { last.3.clone() } else { last.4.clone() };
+            let meta = format!("{} visits · {} → {}", visits.len(), iso_day(visits[0].2), iso_day(last.2));
+            let mut o = with(with(with(with(node("tab", label), "u", json!(last.3)), "t", json!(crate::time::webkit_micros_to_iso(last.2))), "m", json!(meta)), "x", json!(t));
+            o.insert("c".into(), Value::Array(navs));
+            w_first = w_first.min(visits[0].2);
+            w_last = w_last.max(last.2);
+            tabs.push((last.2, Value::Object(o)));
+        }
+        tabs.sort_by_key(|x| std::cmp::Reverse(x.0));
+        tab_total += tabs.len();
+        let n = tabs.len();
+        let name = if w == 0 { "unknown window".to_string() } else { format!("window {w}") };
+        windows.push((w_last, container("hwindow", name, format!("{n} tabs · {} → {}", iso_day(w_first), iso_day(w_last)), tabs.into_iter().map(|x| x.1).collect())));
+    }
+    windows.sort_by_key(|x| std::cmp::Reverse(x.0));
+    let n = windows.len();
+    Ok(Some(container("htabs", "Tabs from History", format!("{tab_total} tabs in {n} windows · every visit, including tabs closed since"), windows.into_iter().map(|x| x.1).collect())))
+}
+
+/// Chrome Journeys: clusters of related visits. Named by their keywords, else their main sites.
+fn journeys_node(c: &Connection, profile: &str) -> Result<Option<Value>> {
+    let mut st = c.prepare(
+        "SELECT j.cluster_id, j.keywords, v.time, v.url, v.display, coalesce(h.title, ''), v.engagement FROM journeys j JOIN journey_visits v ON v.profile = j.profile AND v.cluster_id = j.cluster_id
+         LEFT JOIN visits h ON h.profile = v.profile AND h.visit_id = v.visit_id WHERE j.profile = ?1 ORDER BY j.cluster_id, v.time",
+    )?;
+    let rows: Vec<(i64, String, Option<i64>, String, String, String, Option<f64>)> =
+        st.query_map([profile], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.collect::<rusqlite::Result<_>>()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut out: Vec<(i64, Value)> = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let cid = rows[i].0;
+        let start = i;
+        while i < rows.len() && rows[i].0 == cid {
+            i += 1;
+        }
+        let vs = &rows[start..i];
+        let mut hosts: HashMap<String, usize> = HashMap::new();
+        for v in vs {
+            *hosts.entry(v.4.split('/').next().unwrap_or("").to_string()).or_default() += 1;
+        }
+        let mut top: Vec<(String, usize)> = hosts.into_iter().collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let name = if vs[0].1.is_empty() { top.iter().take(3).map(|x| x.0.clone()).collect::<Vec<_>>().join(", ") } else { vs[0].1.clone() };
+        let (first, last) = (vs.iter().filter_map(|v| v.2).min().unwrap_or(0), vs.iter().filter_map(|v| v.2).max().unwrap_or(0));
+        let visits: Vec<Value> = vs
+            .iter()
+            .map(|v| {
+                let label = if v.5.is_empty() { v.4.clone() } else { v.5.clone() };
+                Value::Object(with(with(with(node("visit", label), "u", json!(v.3)), "t", json!(v.2.and_then(crate::time::webkit_micros_to_iso))), "m", json!(v.6.map(|e| format!("engagement {e:.1}")).unwrap_or_default())))
+            })
+            .collect();
+        out.push((last, container("journey", name, format!("{} visits · {} → {}", visits.len(), iso_day(first), iso_day(last)), visits)));
+    }
+    out.sort_by_key(|x| std::cmp::Reverse(x.0));
+    let n = out.len();
+    Ok(Some(container("journeys", "Journeys", format!("{n} journeys (Chrome's topic clusters)"), out.into_iter().map(|x| x.1).collect())))
+}
+
+/// All accumulated visits of a profile as History > device > month > day > visit.
+fn history_node(c: &Connection, profile: &str) -> Result<Option<Value>> {
+    let mut st = c.prepare(&format!("SELECT time, url, title, {VISIT_META_SQL}, device FROM visits WHERE profile = ?1 ORDER BY device, time DESC"))?;
+    let rows: Vec<(i64, String, String, String, String)> = st.query_map([profile], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, visit_meta(r, 3)?, r.get(10)?)))?.collect::<rusqlite::Result<_>>()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let total = rows.len();
+    let (first, last) = (rows.iter().map(|r| r.0).min().unwrap(), rows.iter().map(|r| r.0).max().unwrap());
+    let iso = |t: i64| crate::time::webkit_micros_to_iso(t).unwrap_or_default();
+    let mut devices: Vec<Value> = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let dev = rows[i].4.clone();
+        let mut months: Vec<Value> = Vec::new();
+        let mut dev_n = 0;
+        while i < rows.len() && rows[i].4 == dev {
+            let month = iso(rows[i].0).get(..7).unwrap_or("").to_string();
+            let mut days: Vec<Value> = Vec::new();
+            let mut month_n = 0;
+            while i < rows.len() && rows[i].4 == dev && iso(rows[i].0).get(..7) == Some(month.as_str()) {
+                let day = iso(rows[i].0).get(..10).unwrap_or("").to_string();
+                let mut visits = Vec::new();
+                while i < rows.len() && rows[i].4 == dev && iso(rows[i].0).get(..10) == Some(day.as_str()) {
+                    let (t, url, title, meta, _) = &rows[i];
+                    let label = if title.is_empty() { url.clone() } else { title.clone() };
+                    visits.push(Value::Object(with(with(with(node("visit", label), "u", json!(url)), "t", json!(iso(*t))), "m", json!(meta))));
+                    i += 1;
+                }
+                month_n += visits.len();
+                days.push(container("day", day, format!("{} visits", visits.len()), visits));
+            }
+            dev_n += month_n;
+            months.push(container("month", month, format!("{month_n} visits"), days));
+        }
+        devices.push(container("hdevice", dev, format!("{dev_n} visits"), months));
+    }
+    let meta = format!("{total} visits · {} → {} · kept across imports", iso(first).get(..10).unwrap_or(""), iso(last).get(..10).unwrap_or(""));
+    Ok(Some(container("history", "History", meta, devices)))
+}
+
+fn count_tabs(ws: &[MWindow]) -> usize {
+    ws.iter().map(|w| w.tabs.len()).sum()
+}
+
+/// Smallest stored bitmap close to 16px for a page url, from the newest import's Favicons DB.
+/// Falls back to any page of the same site, and to other profiles when `profile` has none.
+pub fn favicon(space: &Space, profile: &str, url: &str) -> Result<Option<Vec<u8>>> {
+    let Some(snap) = space.latest_chrome() else { return Ok(None) };
+    let mut profiles: Vec<String> = fs::read_dir(snap.join("raw"))?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    profiles.sort_by_key(|p| p != profile);
+    let site = url.split('/').take(3).collect::<Vec<_>>().join("/") + "/";
+    for p in profiles {
+        let db = snap.join("raw").join(&p).join("Favicons");
+        if p.contains("..") || !db.is_file() {
+            continue;
+        }
+        let conn = crate::history::open(&db)?;
+        let q = "SELECT b.image_data FROM icon_mapping m JOIN favicon_bitmaps b ON b.icon_id = m.icon_id WHERE m.page_url = ?1 ORDER BY abs(b.width - 16) LIMIT 1";
+        let found: Option<Vec<u8>> = conn.query_row(q, [url], |r| r.get(0)).optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        let q2 = "SELECT b.image_data FROM icon_mapping m JOIN favicon_bitmaps b ON b.icon_id = m.icon_id WHERE substr(m.page_url, 1, length(?1)) = ?1 ORDER BY abs(b.width - 16) LIMIT 1";
+        let found: Option<Vec<u8>> = conn.query_row(q2, [&site], |r| r.get(0)).optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+/// git-gc style storage dedup: byte-identical files under sources/ (same size and sha256) are
+/// replaced by hard links to one copy. Content is unchanged; nothing that differs is touched.
+pub fn gc(space: &Space) -> Result<Value> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![space.root.join("sources")];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d)?.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    for f in files {
+        let len = fs::metadata(&f)?.len();
+        if len > 0 {
+            by_size.entry(len).or_default().push(f);
+        }
+    }
+    let (mut linked, mut bytes) = (0u64, 0u64);
+    for (len, group) in by_size.into_iter().filter(|(_, g)| g.len() > 1) {
+        let mut first_of: HashMap<String, PathBuf> = HashMap::new();
+        for f in group {
+            let (_, sha) = hash_file(&f)?;
+            match first_of.get(&sha) {
+                None => {
+                    first_of.insert(sha, f);
+                }
+                Some(orig) => {
+                    let tmp = f.with_extension("gc-link");
+                    let _ = fs::remove_file(&tmp);
+                    fs::hard_link(orig, &tmp)?;
+                    fs::rename(&tmp, &f)?;
+                    linked += 1;
+                    bytes += len;
+                }
+            }
+        }
+    }
+    Ok(json!({"identical_files_linked": linked, "bytes_shared": bytes}))
+}
+
+pub fn sources(c: &Connection) -> Result<Value> {
+    let mut st = c.prepare("SELECT id, kind, label, imported_at, origin, sha256, stats FROM sources ORDER BY imported_at")?;
+    let rows: Vec<Value> = st
+        .query_map([], |r| {
+            Ok(json!({"id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "label": r.get::<_, Option<String>>(2)?, "imported_at": r.get::<_, Option<String>>(3)?,
+                "origin": r.get::<_, Option<String>>(4)?, "sha256": r.get::<_, Option<String>>(5)?, "stats": r.get::<_, Option<String>>(6)?.and_then(|s| serde_json::from_str::<Value>(&s).ok())}))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(json!(rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SB: &str = r#"{"format":"nxs.json.v2","collections":[{"id":"c1","created":1757147913421,"title":"all","folders":[{"id":"w1","state":"maximized","links":[{"url":"https://a.example/","title":"A","groupId":7,"id":"x"}]}]}],
+      "history":[{"id":1,"created":1757146938734,"type":"snapshot-scheduled","windows":[{"id":5,"tabs":[{"url":"https://a.example/","title":"A","active":true,"id":1},{"url":"https://b.example/x","title":"Bee","groupId":-1,"id":2}]}]},
+                 {"id":2,"created":1757146999000,"type":"browser-closed","windows":[{"id":5,"tabs":[{"url":"https://b.example/x","title":"Bee","id":2}]}]}]}"#;
+
+    #[test]
+    fn session_buddy_import_dedups_searches_and_verifies() {
+        let dir = crate::testdir::tempdir().unwrap();
+        let space = Space::create(&dir.path().join("sp"), Some("t")).unwrap();
+        let file = dir.path().join("backup.json");
+        fs::write(&file, SB).unwrap();
+        let (_, added, stats) = space.add_session_buddy(&file).unwrap();
+        assert!(added);
+        assert_eq!(stats["new_moments"], 3);
+        assert!(!space.add_session_buddy(&file).unwrap().1, "identical file is not added twice");
+        let c = space.connect().unwrap();
+        let r = search(&c, "bee", "", "", "rel", 10, 0).unwrap();
+        let seen = r["results"].as_array().unwrap().iter().find(|x| x["kind"] == "seen").unwrap();
+        assert_eq!(seen["url"], "https://b.example/x");
+        assert_eq!(seen["seen"], 2);
+        assert_eq!(r["results"].as_array().unwrap().iter().filter(|x| x["kind"] == "collection_link").count(), 0);
+        let all = search(&c, "", "collection_link", "", "time", 10, 0).unwrap();
+        assert_eq!(all["results"][0]["url"], "https://a.example/");
+        let m = moments(&c, "", "", 10, 0).unwrap();
+        assert_eq!(m["total"], 3);
+        let first = m["moments"].as_array().unwrap().iter().find(|x| x["type"] == "snapshot-scheduled").unwrap()["id"].as_i64().unwrap();
+        let mo = moment(&c, first).unwrap();
+        assert_eq!(mo["windows"][0]["tabs"][0]["url"], "https://a.example/");
+        assert!(mo["windows"][0]["tabs"][1]["group"].is_null(), "groupId -1 means no group");
+        let v = space.verify_session_buddy(&file).unwrap();
+        assert_eq!(v["safe_to_delete"], true, "{v}");
+        // Reindex from sources reproduces the same counts.
+        let before = space.stats().unwrap();
+        let after = space.reindex().unwrap();
+        assert_eq!((before.moments, before.items), (after.moments, after.items));
+        // A file whose content is not in the space is not safe.
+        let other = dir.path().join("other.json");
+        fs::write(&other, SB.replace("Bee", "Wasp")).unwrap();
+        let v = space.verify_session_buddy(&other).unwrap();
+        assert_eq!(v["safe_to_delete"], false);
+        assert!(!v["content_missing"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_chain_recovers_all_older_entries() {
+        let dir = crate::testdir::tempdir().unwrap();
+        let urls = (1..=5).map(|i| format!(r#"{{"id":{i},"url":"https://e/{i}","title":"T{i}"}}"#)).collect::<Vec<_>>().join("\n");
+        fs::write(dir.path().join("history_urls.jsonl"), urls).unwrap();
+        // Chain 1 <- 2 (opener) <- 3 (from) <- 4 <- 5; visit times 100..500 s.
+        let visits = [(1, 0, 0), (2, 0, 1), (3, 2, 0), (4, 3, 0), (5, 4, 0)]
+            .iter()
+            .map(|(id, from, opener)| format!(r#"{{"id":{id},"url":{id},"visit_time":{},"from_visit":{from},"opener_visit":{opener}}}"#, id * 100_000_000))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(dir.path().join("history_visits.jsonl"), visits).unwrap();
+        let chains = HistoryChains::load(dir.path()).unwrap();
+        // Chrome kept only entries 4 and 5 on disk.
+        let mut h = vec![
+            MNav { url: "https://e/4".into(), raw_time: Some(400_000_000), ..Default::default() },
+            MNav { url: "https://e/5".into(), raw_time: Some(500_000_000), current: true, ..Default::default() },
+        ];
+        chains.extend(&mut h);
+        let urls: Vec<_> = h.iter().map(|n| (n.url.as_str(), n.recovered)).collect();
+        assert_eq!(urls, vec![("https://e/1", true), ("https://e/2", true), ("https://e/3", true), ("https://e/4", false), ("https://e/5", false)]);
+        assert!(h[4].current);
+    }
+
+    #[test]
+    fn gc_links_only_identical_files() {
+        let dir = crate::testdir::tempdir().unwrap();
+        let space = Space::create(&dir.path().join("sp"), None).unwrap();
+        let src = space.root.join("sources/chrome");
+        for (d, body) in [("a", "same bytes"), ("b", "same bytes"), ("c", "same bytez")] {
+            fs::create_dir_all(src.join(d)).unwrap();
+            fs::write(src.join(d).join("Bookmarks"), body).unwrap();
+        }
+        let r = gc(&space).unwrap();
+        assert_eq!(r["identical_files_linked"], 1);
+        assert_eq!(fs::read_to_string(src.join("b/Bookmarks")).unwrap(), "same bytes");
+        assert_eq!(fs::read_to_string(src.join("c/Bookmarks")).unwrap(), "same bytez");
+        assert!(!src.join("b/Bookmarks.gc-link").exists());
+    }
+
+    #[test]
+    fn fts_query_quotes_words_as_prefixes() {
+        assert_eq!(fts_query("git hub/x"), "\"git\"* \"hub\"* \"x\"*");
+        assert_eq!(fts_query("  "), "");
+    }
+}
+}
+
+pub mod extension {
+//! A tiny unpacked Chrome extension that lets the ownurls page focus an already open tab.
+//! Load it once per profile from chrome://extensions (Developer mode -> Load unpacked).
+
+pub const MANIFEST: &str = r#"{
+  "manifest_version": 3,
+  "name": "ownurls focus",
+  "version": "0.1",
+  "description": "Lets the local ownurls page focus an already open tab.",
+  "permissions": ["tabs"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [{ "matches": ["http://127.0.0.1/*", "http://localhost/*"], "js": ["content.js"] }]
+}
+"#;
+
+pub const BACKGROUND: &str = r#"// Find a tab with the url in this profile, focus its window and activate it.
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (!msg || msg.type !== 'focus') return;
+  const norm = u => (u || '').replace(/#.*$/, '');
+  chrome.tabs.query({}, tabs => {
+    const t = tabs.find(t => t.url === msg.url) || tabs.find(t => norm(t.url) === norm(msg.url));
+    if (!t) return reply({ found: false, tabs: tabs.length });
+    chrome.windows.update(t.windowId, { focused: true }, () =>
+      chrome.tabs.update(t.id, { active: true }, () => reply({ found: true, windowId: t.windowId, index: t.index })));
+  });
+  return true;
+});
+"#;
+
+pub const CONTENT: &str = r#"// Bridge between the ownurls page and the extension.
+document.documentElement.dataset.ownurlsExtension = '1';
+window.addEventListener('message', e => {
+  if (e.source !== window || !e.data || e.data.type !== 'ownurls-focus') return;
+  chrome.runtime.sendMessage({ type: 'focus', url: e.data.url }, r =>
+    window.postMessage(Object.assign({ type: 'ownurls-focus-result', id: e.data.id }, r || { found: false }), '*'));
+});
+"#;
+
+pub fn write(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("manifest.json"), MANIFEST)?;
+    std::fs::write(dir.join("background.js"), BACKGROUND)?;
+    std::fs::write(dir.join("content.js"), CONTENT)
+}
+}
+
+pub mod server {
+//! Minimal std HTTP server (localhost only) with a JSON API and one embedded page.
+
+use crate::space::{self, Space};
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 => {
+                match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                    Ok(v) => {
+                        out.push(v);
+                        i += 2;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn parse_query(q: &str) -> HashMap<String, String> {
+    q.split('&').filter(|p| !p.is_empty()).map(|p| {
+        let (k, v) = p.split_once('=').unwrap_or((p, ""));
+        (decode(k), decode(v))
+    }).collect()
+}
+
+fn respond(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> std::io::Result<()> {
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len())?;
+    stream.write_all(body)
+}
+
+fn respond_cached(stream: &mut TcpStream, ctype: &str, body: &[u8]) -> std::io::Result<()> {
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: max-age=86400\r\nConnection: close\r\n\r\n", body.len())?;
+    stream.write_all(body)
+}
+
+fn handle(space_root: &std::path::Path, mut stream: TcpStream) -> Result<()> {
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream.try_clone()?);
+    reader.read_line(&mut line)?;
+    let mut ownurls_header = false;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
+            break;
+        }
+        ownurls_header |= h.to_ascii_lowercase().starts_with("x-ownurls:");
+    }
+    let method = line.split_whitespace().next().unwrap_or("GET").to_string();
+    let target = line.split_whitespace().nth(1).unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let q = parse_query(query);
+    let get = |k: &str| q.get(k).cloned().unwrap_or_default();
+    let num = |k: &str, d: i64| q.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+    if path == "/" {
+        return Ok(respond(&mut stream, "200 OK", "text/html; charset=utf-8", PAGE.as_bytes())?);
+    }
+    if path == "/api/icon" {
+        let space = Space::open(space_root)?;
+        return Ok(match space::favicon(&space, &get("profile"), &get("url")) {
+            Ok(Some(png)) => respond_cached(&mut stream, "image/png", &png)?,
+            _ => respond(&mut stream, "404 Not Found", "text/plain", b"")?,
+        });
+    }
+    if path == "/api/open" {
+        // Side effect: only POST with the custom header, which a cross-site page cannot send without CORS.
+        if method != "POST" || !ownurls_header {
+            return Ok(respond(&mut stream, "403 Forbidden", "text/plain", b"POST with X-Ownurls header required")?);
+        }
+        let r = open_in_chrome(&get("profile"), &get("url"));
+        let body = match r {
+            Ok(v) => v.to_string(),
+            Err(e) => json!({"error": format!("{e:#}")}).to_string(),
+        };
+        return Ok(respond(&mut stream, "200 OK", "application/json", body.as_bytes())?);
+    }
+    let space = Space::open(space_root)?;
+    let c = space.connect()?;
+    let result: Result<Value> = match path {
+        "/api/search" => space::search(&c, &get("q"), &get("kind"), &get("source"), &get("sort"), num("limit", 50).min(500), num("offset", 0)),
+        "/api/url" => space::url_detail(&c, &get("url")),
+        "/api/moments" => space::moments(&c, &get("source"), &get("type"), num("limit", 100).min(1000), num("offset", 0)),
+        "/api/moment" => space::moment(&c, num("id", 0)),
+        "/api/fulltree" => {
+            let body = cached_tree(&space, &c)?;
+            return Ok(respond(&mut stream, "200 OK", "application/json", body.as_bytes())?);
+        }
+        "/api/sources" => space::sources(&c).map(|s| json!({"name": space.name(), "sources": s, "stats": space.stats().ok()})),
+        _ => {
+            return Ok(respond(&mut stream, "404 Not Found", "text/plain", b"not found")?);
+        }
+    };
+    match result {
+        Ok(v) => respond(&mut stream, "200 OK", "application/json", v.to_string().as_bytes())?,
+        Err(e) => respond(&mut stream, "500 Internal Server Error", "application/json", json!({"error": format!("{e:#}")}).to_string().as_bytes())?,
+    }
+    Ok(())
+}
+
+fn chrome_exe() -> Option<std::path::PathBuf> {
+    let mut c = vec![
+        std::path::PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        std::path::PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        std::path::PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        std::path::PathBuf::from("/usr/bin/google-chrome"),
+    ];
+    if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+        c.push(std::path::PathBuf::from(l).join(r"Google\Chrome\Application\chrome.exe"));
+    }
+    c.into_iter().find(|p| p.is_file())
+}
+
+/// Open `url` as a new tab in the given Chrome profile (Chrome reuses the running instance).
+fn open_in_chrome(profile: &str, url: &str) -> Result<Value> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        anyhow::bail!("only http(s) urls can be opened");
+    }
+    if profile.chars().any(|c| c == '"' || c == '/' || c == '\\' || c.is_control()) {
+        anyhow::bail!("invalid profile name");
+    }
+    let exe = chrome_exe().ok_or_else(|| anyhow::anyhow!("chrome executable not found"))?;
+    let mut cmd = std::process::Command::new(exe);
+    if !profile.is_empty() {
+        cmd.arg(format!("--profile-directory={profile}"));
+    }
+    cmd.arg(url).spawn()?;
+    Ok(json!({"opened": url, "profile": profile}))
+}
+
+/// The full tree is costly to build (session, bookmarks, sync files); rebuild only when the index changes.
+/// Built once per index state and kept in memory and in `<space>/cache/tree.json`, so restarts
+/// don't rebuild it. Concurrent requests wait for the one build instead of starting their own.
+fn cached_tree(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::Arc<String>> {
+    use std::sync::{Arc, Mutex};
+    static CACHE: Mutex<Option<(String, Arc<String>)>> = Mutex::new(None);
+    let key = format!("{:?}|{:?}", space.latest_chrome(), std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok());
+    let mut guard = CACHE.lock().unwrap();
+    if let Some((k, v)) = guard.as_ref() {
+        if *k == key {
+            return Ok(v.clone());
+        }
+    }
+    let dir = space.root.join("cache");
+    if std::fs::read_to_string(dir.join("tree.key")).ok().as_deref() == Some(key.as_str()) {
+        if let Ok(body) = std::fs::read_to_string(dir.join("tree.json")) {
+            let v = Arc::new(body);
+            *guard = Some((key, v.clone()));
+            return Ok(v);
+        }
+    }
+    let v = Arc::new(space::full_tree(space, c)?.to_string());
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("tree.json"), v.as_bytes())?;
+    std::fs::write(dir.join("tree.key"), &key)?;
+    *guard = Some((key, v.clone()));
+    Ok(v)
+}
+
+pub fn serve(space_root: &std::path::Path, port: u16) -> Result<()> {
+    Space::open(space_root)?;
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    println!("ownurls: serving {} at http://127.0.0.1:{port}/", space_root.display());
+    // Build (or load) the tree now, not on the first browser request.
+    let root = space_root.to_path_buf();
+    std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        let r = Space::open(&root).and_then(|s| { let c = s.connect()?; cached_tree(&s, &c).map(|v| v.len()) });
+        match r {
+            Ok(n) => eprintln!("ownurls: tree ready ({n} bytes) in {:.2}s", t.elapsed().as_secs_f64()),
+            Err(e) => eprintln!("ownurls: tree failed: {e:#}"),
+        }
+    });
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let root = space_root.to_path_buf();
+        std::thread::spawn(move || {
+            if let Err(e) = handle(&root, stream) {
+                eprintln!("ownurls: request failed: {e:#}");
+            }
+        });
+    }
+    Ok(())
+}
+
+const PAGE: &str = r##"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ownurls</title>
+<style>
+:root{--bg:#fbfaf8;--fg:#1f2328;--muted:#6b7280;--line:#e5e2dc;--accent:#2f6f5e;--chip:#efece6;--hover:#f3f1ec}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--fg:#e6e6e3;--muted:#9aa0a6;--line:#2c3035;--accent:#7cc4ad;--chip:#23272b;--hover:#1e2226}}
+*{box-sizing:border-box}html,body{height:100%}body{display:flex;flex-direction:column;margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}
+header{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;z-index:2}
+h1{font-size:16px;margin:0 8px 0 0}nav button{background:none;border:0;color:var(--muted);font:inherit;padding:6px 10px;border-radius:6px;cursor:pointer}
+nav button.on{color:var(--fg);background:var(--chip)}input,select{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
+#q{flex:1;min-width:200px}main{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:0}
+#list{border-right:1px solid var(--line);overflow:auto;min-height:0}#detail{overflow:auto;min-height:0;padding:0 18px 14px}
+.phead{position:sticky;top:0;background:var(--bg);padding:12px 0 8px;border-bottom:1px solid var(--line);z-index:1}.pctl{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.url{padding:6px 0;border-bottom:1px solid var(--line)}.url.cur{background:var(--hover);outline:2px solid var(--accent)}.url a{color:var(--fg);text-decoration:none}.url a:hover{text-decoration:underline}
+.fav{width:16px;height:16px;vertical-align:-3px;margin-right:4px}.tgt{border:0;background:none;cursor:pointer;padding:0 4px 0 0;font-size:13px}#toast{position:fixed;right:16px;bottom:16px;background:var(--fg);color:var(--bg);padding:8px 12px;border-radius:6px;opacity:0;transition:opacity .3s;z-index:9;max-width:60ch}
+.hgrp{margin:6px 0}.hgrp>summary{cursor:pointer;padding:4px 0}header{position:static}
+.chips{display:flex;gap:6px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--line)}.chip{background:var(--chip);border:0;border-radius:999px;padding:3px 10px;font:inherit;font-size:12px;color:var(--fg);cursor:pointer}.chip.on{background:var(--accent);color:var(--bg)}
+.row{padding:8px 16px;border-bottom:1px solid var(--line);cursor:pointer}.row:hover,.row.sel{background:var(--hover)}
+.t{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.u{color:var(--accent);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.m{color:var(--muted);font-size:12px}.k{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin-right:6px}
+.win{border:1px solid var(--line);border-radius:8px;margin:10px 0;padding:8px 10px}.grp{border-left:3px solid var(--accent);padding-left:8px;margin:6px 0}
+.tab{padding:3px 0}.tab a{color:var(--fg);text-decoration:none}.tab a:hover{text-decoration:underline}.hist{margin:2px 0 4px 16px;font-size:12px;color:var(--muted)}.hist .cur{color:var(--fg);font-weight:500}
+.tn.scope{outline:1px dashed var(--accent)}#treeCtl{display:flex;gap:4px;align-items:center}
+.tn{padding:3px 12px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tn:hover,.tn.sel{background:var(--hover)}.tg{display:inline-block;width:16px;color:var(--muted)}mark{background:#f5d76e;color:inherit;border-radius:2px}.tab.cur{font-weight:600}
+.pager{display:flex;gap:8px;padding:10px 16px}button.b{font:inherit;padding:5px 10px;border:1px solid var(--line);background:var(--bg);color:var(--fg);border-radius:6px;cursor:pointer}
+.empty{color:var(--muted);padding:24px 16px}a{color:var(--accent)}
+@media (max-width:760px){main{grid-template-columns:1fr;grid-template-rows:40% 60%}#list{border-right:0;border-bottom:1px solid var(--line)}}
+</style></head><body>
+<header><h1 id="name">ownurls</h1><nav><button id="tSpace" class="on">Space</button><button id="tSearch">Search</button><button id="tMoments">Moments</button><button id="tSources">Sources</button></nav>
+<input id="q" placeholder="Search urls, titles, groups, folders…" autofocus>
+<span id="treeCtl"><select id="mode" title="Filter hides non-matching nodes; Find keeps the tree and steps through matches"><option value="filter">filter tree</option><option value="find">find in tree</option></select>
+<button class=b id="prevM" title="previous match">‹</button><span id="mpos" class=m></span><button class=b id="nextM" title="next match (Enter)">›</button></span>
+<select id="src"><option value="">all sources</option><option value="chrome">chrome</option><option value="session-buddy">session-buddy</option></select>
+<select id="sort"><option value="rel">relevance</option><option value="time">newest</option></select></header>
+<div class="chips" id="chips"></div>
+<main><section id="list"></section><section id="detail"><div class="empty">Select a result or a moment.</div></section></main>
+<script>
+const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const api=async(p,o={})=>{const u=new URL(p,location);for(const[k,v]of Object.entries(o))u.searchParams.set(k,v);const r=await fetch(u);return r.json()};
+const S={view:'space',kind:'',offset:0,mtype:''};const day=t=>t?t.replace('T',' ').slice(0,16):'';
+function tabs(v){$('#treeCtl').style.display=v==='space'?'':'none';for(const b of ['Space','Search','Moments','Sources'])$('#t'+b).classList.toggle('on',v===b.toLowerCase());S.view=v;S.offset=0;render()}
+$('#tSpace').onclick=()=>tabs('space');$('#tSearch').onclick=()=>tabs('search');$('#tMoments').onclick=()=>tabs('moments');$('#tSources').onclick=()=>tabs('sources');
+let timer;$('#q').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>{S.offset=0;if(S.view==='space'){FI=0;LIMIT=300;return spaceView()}if(S.view!=='search')tabs('search');else render()},180)};
+$('#src').onchange=$('#sort').onchange=()=>{S.offset=0;render()};
+async function render(){if(S.view==='space')return spaceView();if(S.view==='search')return search();if(S.view==='moments')return momentsList();return sourcesView()}
+async function search(){const r=await api('/api/search',{q:$('#q').value,kind:S.kind,source:$('#src').value,sort:$('#sort').value,offset:S.offset,limit:50});
+ if(r.error){$('#list').innerHTML='<div class=empty>'+esc(r.error)+'</div>';return}
+ const total=Object.values(r.facets).reduce((a,b)=>a+b,0);
+ $('#chips').innerHTML=['',...Object.keys(r.facets).sort()].map(k=>`<button class="chip ${S.kind===k?'on':''}" data-k="${k}">${k||'all'} ${k?r.facets[k]:total}</button>`).join('');
+ $('#chips').querySelectorAll('.chip').forEach(b=>b.onclick=()=>{S.kind=b.dataset.k;S.offset=0;search()});
+ $('#list').innerHTML=r.results.map((x,i)=>`<div class=row data-i=${i}><div class=t><span class=k>${esc(x.kind)}</span>${esc(x.title||x.url)}</div><div class=u>${esc(x.url)}</div><div class=m>${day(x.last)}${x.seen>1?' · seen '+x.seen+'×':''} · ${esc(x.context)}</div></div>`).join('')||'<div class=empty>No results.</div>';
+ $('#list').insertAdjacentHTML('beforeend',pager(r.results.length,50));
+ $('#list').querySelectorAll('.row').forEach(el=>el.onclick=()=>{sel(el);urlDetail(r.results[el.dataset.i].url)})}
+function pager(n,size){return `<div class=pager>${S.offset?'<button class=b onclick="S.offset-='+size+';render()">← prev</button>':''}${n===size?'<button class=b onclick="S.offset+='+size+';render()">next →</button>':''}</div>`}
+function sel(el){document.querySelectorAll('.row.sel').forEach(x=>x.classList.remove('sel'));el.classList.add('sel')}
+async function urlDetail(url){const d=await api('/api/url',{url});
+ $('#detail').innerHTML=`<h2 style="font-size:15px;word-break:break-all"><a href="${esc(url)}" target=_blank rel=noopener>${esc(url)}</a></h2>
+ <h3 style="font-size:13px">Open in ${d.moments.length} moments</h3>${d.moments.length?`<div class=m>${day(d.moments[0].time)} → ${day(d.moments.at(-1).time)}</div>`:''}
+ <div>${d.moments.slice(-40).reverse().map(m=>`<div class=tab><a href="#" data-m=${m.id}>${day(m.time)} · ${esc(m.type)} · ${esc(m.title)}</a></div>`).join('')}</div>
+ <h3 style="font-size:13px">Records</h3>${d.rows.map(x=>`<div class=tab><span class=k>${esc(x.kind)}</span>${esc(x.title)}<div class=m>${day(x.time||x.last)} · ${esc(x.context)} · ${esc(x.source)}</div>${Array.isArray(x.data)?hist(x.data):''}</div>`).join('')}`;
+ $('#detail').querySelectorAll('[data-m]').forEach(a=>a.onclick=e=>{e.preventDefault();momentDetail(+a.dataset.m)})}
+function hist(h){return h.length>1?`<div class=hist>${h.map(n=>`<div class="${n.current?'cur':''}">${day(n.time)} <a href="${esc(n.url)}" target=_blank rel=noopener>${esc(n.title||n.url)}</a></div>`).join('')}</div>`:''}
+async function momentsList(){const r=await api('/api/moments',{source:$('#src').value,type:S.mtype,offset:S.offset,limit:100});
+ $('#chips').innerHTML=['',...Object.keys(r.types).sort()].map(k=>`<button class="chip ${S.mtype===k?'on':''}" data-k="${k}">${k||'all'} ${k?r.types[k]:''}</button>`).join('');
+ $('#chips').querySelectorAll('.chip').forEach(b=>b.onclick=()=>{S.mtype=b.dataset.k;S.offset=0;momentsList()});
+ $('#list').innerHTML=r.moments.map(m=>`<div class=row data-id=${m.id}><div class=t>${day(m.time)} · ${esc(m.title)}</div><div class=m>${esc(m.type)} · ${m.windows} windows · ${m.tabs} tabs · ${esc(m.source)}</div></div>`).join('')+pager(r.moments.length,100);
+ $('#list').querySelectorAll('.row').forEach(el=>el.onclick=()=>{sel(el);momentDetail(+el.dataset.id)})}
+function filt(){return $('#q').value.toLowerCase()}
+function renderWindows(windows){const f=filt();
+ return windows.map((w,i)=>{const groups=Object.fromEntries((w.groups||[]).map(g=>[g.id,g]));const parts=[];let cur=null,buf=[];
+  const flush=()=>{if(!buf.length)return;const g=groups[cur];parts.push(cur?`<div class=grp><div class=m>group ${esc(g&&g.title||cur)}${g&&g.color?' · '+esc(g.color):''}</div>${buf.join('')}</div>`:buf.join(''));buf=[]};
+  for(const t of w.tabs){if(f&&!(t.url+' '+t.title+' '+(t.history||[]).map(n=>n.url+' '+n.title).join(' ')).toLowerCase().includes(f))continue;if((t.group||null)!==cur){flush();cur=t.group||null}
+   buf.push(`<div class=tab>${t.active?'▸ ':''}${t.pinned?'📌 ':''}<a href="${esc(t.url)}" target=_blank rel=noopener>${esc(t.title||t.url)}</a><div class=u>${esc(t.url)}</div>${hist(t.history||[])}</div>`)}
+  flush();return parts.length?`<div class=win><div class=m>window ${i+1} · ${w.tabs.length} tabs${w.state?' · '+esc(w.state):''}</div>${parts.join('')}</div>`:''}).join('')}
+async function momentDetail(id){const m=await api('/api/moment',{id});S.last=()=>momentDetail(id);const f=filt();
+ const nav=`<div class=pager>${m.prev?`<button class=b data-go=${m.prev}>← earlier</button>`:''}${m.next?`<button class=b data-go=${m.next}>later →</button>`:''}</div>`;
+ $('#detail').innerHTML=`<h2 style="font-size:15px">${day(m.time)} · ${esc(m.title)}</h2><div class=m>${esc(m.type)} · ${esc(m.source)}${f?' · filtered by “'+esc(f)+'”':''}</div>${nav}${renderWindows(m.windows)}${nav}`;
+ $('#detail').querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>momentDetail(+b.dataset.go));$('#detail').scrollTop=0}
+const ICON={profile:'👤',device:'🖥️',window:'🪟',group:'🏷️',nogroup:'▫️',tab:'📄',nav:'↳',saved_groups:'🗃️',saved_group:'🏷️',bookmarks:'⭐',folder:'📁',bookmark:'🔖',recently_closed:'↩️',closed:'🗑️',collections:'📚',collection:'📚',history:'🕘',hdevice:'🖥️',month:'🗓️',day:'📅',visit:'🕘',searchs:'🔎',search:'🔎',htabs:'🗂️',hwindow:'🪟',journeys:'🧭',journey:'🧭',downloads:'⬇️',download:'⬇️',shortcuts:'⌨️',shortcut:'⌨️',top_sites:'🏆',top_site:'🏆'};
+const icon=n=>n.k==='device'&&/^(phone|tablet)/.test(n.m||'')?'📱':n.k==='saved_group'?(/· open/.test(n.m)?'🟢':'⚪'):(ICON[n.k]||'•');
+const URLK=new Set(['tab','bookmark','visit','search','download','shortcut','top_site']);const isUrl=n=>URLK.has(n.k);const isBox=n=>!isUrl(n)&&n.k!=='nav';
+let T=null;const OPEN=new Set();let SEL=null;let SCOPE=null;let FI=0;let HITS=[];let CUR=null;let LIMIT=300;S.order='tree';
+async function loadTree(){if(T)return T;$('#list').innerHTML='<div class=empty>Loading tree…</div>';const r=await api('/api/fulltree');const nodes=[];
+ const walk=(n,p,d)=>{n.i=nodes.length;n.p=p;n.d=d;n.s=((n.n||'')+' '+(n.u||'')).toLowerCase();nodes.push(n);(n.c||[]).forEach(c=>walk(c,n,d+1));n.e=nodes.length;
+  n.q=n.k==='tab'?n.s+' '+(n.c||[]).map(c=>c.s).join(' '):n.s;n.cnt=isUrl(n)?1:(n.c||[]).reduce((a,c)=>a+c.cnt,0)};
+ r.roots.forEach(n=>walk(n,null,0));r.roots.forEach(n=>OPEN.add(n.i));T={nodes,roots:r.roots,source:r.source};return T}
+const crumbs=(n,from)=>{const a=[];for(let x=n.p;x&&x!==from;x=x.p)a.unshift(x.n);return a.join(' › ')};
+function mark(text,f){text=String(text??'');if(!f)return esc(text);const i=text.toLowerCase().indexOf(f);return i<0?esc(text):esc(text.slice(0,i))+'<mark>'+esc(text.slice(i,i+f.length))+'</mark>'+esc(text.slice(i+f.length))}
+// Hits: url nodes matching the text (own text or history), plus every url under a container whose name matches.
+function computeHits(f){const out=[];if(!f)return out;const lo=SCOPE?SCOPE.i:0,hi=SCOPE?SCOPE.e:T.nodes.length;
+ for(let i=lo;i<hi;i++){const x=T.nodes[i];if(isBox(x)&&x!==SCOPE&&x.s.includes(f)){for(let j=x.i;j<x.e;j++)if(isUrl(T.nodes[j]))out.push(T.nodes[j]);i=x.e-1}else if(isUrl(x)&&x.q.includes(f))out.push(x)}return out}
+async function spaceView(){await loadTree();S.last=spaceView;const f=filt();const find=$('#mode').value==='find';HITS=computeHits(f);
+ const hitCount=new Map();if(f)for(const h of HITS)for(let x=h.p;x;x=x.p)hitCount.set(x.i,(hitCount.get(x.i)||0)+1);
+ CUR=null;if(find&&HITS.length){FI=Math.min(FI,HITS.length-1);CUR=HITS[FI];for(let x=CUR.p;x;x=x.p){OPEN.add(x.i);OPEN.delete(-1-x.i)}SEL=CUR.p}
+ $('#mpos').textContent=f?(find?(HITS.length?`${FI+1}/${HITS.length}`:'0/0'):`${HITS.length} urls`):'';
+ const scope=SCOPE?` <button class=chip id=scopeX title="search the whole space again">within: ${esc(SCOPE.n)} ✕</button>`:'';
+ $('#chips').innerHTML=(f?`<span class=m>${HITS.length} urls match${find?' · Enter / ‹ › step through them':''}</span>`:`<span class=m>tree: profile → device → window → group · bookmarks · saved groups (🟢 open / ⚪ closed) · recently closed · urls on the right · import ${esc(T.source||'')}</span>`)+scope;
+ const sx=$('#scopeX');if(sx)sx.onclick=()=>{SCOPE=null;FI=0;spaceView()};
+ const out=[];const filtering=f&&!find;
+ const render=n=>{if(!isBox(n))return;if(filtering&&!hitCount.has(n.i))return;const kids=(n.c||[]).filter(isBox).filter(c=>!filtering||hitCount.has(c.i));
+  const open=OPEN.has(n.i)||(filtering&&!OPEN.has(-1-n.i));const cnt=f?`${hitCount.get(n.i)||0}/${n.cnt}`:n.cnt;
+  out.push(`<div class="tn${SEL===n?' sel':''}${SCOPE===n?' scope':''}" data-i=${n.i} style="padding-left:${8+n.d*16}px"><span class=tg data-t=${n.i}>${kids.length?(open?'▾':'▸'):'&nbsp;'}</span>${icon(n)} ${mark(n.n,f)} <span class=m>${cnt} · ${esc(n.m||'')}</span></div>`);
+  if(open)kids.forEach(render)};
+ T.roots.forEach(render);
+ $('#list').innerHTML=out.join('')||'<div class=empty>No matches.</div>';
+ $('#list').querySelectorAll('.tn').forEach(el=>el.onclick=e=>{const n=T.nodes[+el.dataset.i];
+  if(e.target.dataset.t!==undefined){if(OPEN.has(n.i)){OPEN.delete(n.i);OPEN.add(-1-n.i)}else{OPEN.add(n.i);OPEN.delete(-1-n.i)}return spaceView()}
+  SEL=n;LIMIT=300;$('#list').querySelectorAll('.tn.sel').forEach(x=>x.classList.remove('sel'));el.classList.add('sel');urlPanel()});
+ urlPanel();if(CUR){const el=$('#list').querySelector(`[data-i="${SEL.i}"]`);if(el)el.scrollIntoView({block:'nearest'})}}
+function profileOf(n){let r=n;while(r.p)r=r.p;const m=/^Chrome profile (.+)$/.exec(r.m||'');return m?m[1]:''}
+let FOCUS_ID=0;function toast(t){let el=$('#toast');if(!el){el=document.createElement('div');el.id='toast';document.body.appendChild(el)}el.textContent=t;el.style.opacity=1;clearTimeout(el._t);el._t=setTimeout(()=>el.style.opacity=0,3500)}
+// 🎯: focus the open tab through the "ownurls focus" extension, else open it in the node's profile.
+async function target(n){const url=n.u,prof=profileOf(n);
+ if(document.documentElement.dataset.ownurlsExtension){const id=++FOCUS_ID;
+  const r=await new Promise(res=>{const h=e=>{if(e.data&&e.data.type==='ownurls-focus-result'&&e.data.id===id){removeEventListener('message',h);res(e.data)}};addEventListener('message',h);postMessage({type:'ownurls-focus',url,id},'*');setTimeout(()=>{removeEventListener('message',h);res({found:false,timeout:true})},2000)});
+  if(r.found)return toast('Focused the open tab in Chrome');}
+ const r=await fetch('/api/open?'+new URLSearchParams({profile:prof,url}),{method:'POST',headers:{'X-Ownurls':'1'}}).then(r=>r.json()).catch(e=>({error:String(e)}));
+ toast(r.error?('Could not open: '+r.error):(document.documentElement.dataset.ownurlsExtension?'Not open in this profile; opened':'Opened')+` in Chrome profile ${prof||'(default)'}`+(document.documentElement.dataset.ownurlsExtension?'':' · install the ownurls focus extension to focus open tabs'))}
+function host(u){try{return new URL(u).hostname||u.split(':')[0]}catch(e){return '(no host)'}}
+function histHtml(x,f){return (x.c||[]).map(c=>`<div class="${c.m==='current'?'cur':''}">${day(c.t)} <a href="${esc(c.u)}" target=_blank rel=noopener>${mark(c.n||c.u,f)}</a>${c.m==='from History'?' <span class=m>· from History</span>':''}</div>`).join('')}
+function urlRow(x,f,from){const navs=(x.c||[]);let rec=0;for(const c of navs)if(c.m==='from History')rec++;
+ const open=x===CUR||(f&&navs.some(c=>c.s.includes(f)));
+ return `<div class="url${x===CUR?' cur':''}" data-i=${x.i}><img class=fav loading=lazy alt="" src="/api/icon?${new URLSearchParams({profile:profileOf(x),url:x.u})}" onerror="this.style.visibility='hidden'"><button class=tgt data-g=${x.i} title="focus in Chrome if open, else open it in profile ${esc(profileOf(x))}">🎯</button>${icon(x)} <a href="${esc(x.u)}" target=_blank rel=noopener>${mark(x.n||x.u,f)}</a>${x.m?` <span class=m>${esc(x.m)}</span>`:''}${x.t?` <span class=m>${day(x.t)}</span>`:''}
+  <div class=u>${mark(x.u,f)}</div><div class=m>${esc(crumbs(x,from))}</div>
+  ${navs.length>1?`<details class=hd data-h=${x.i} ${open?'open':''}><summary class=m>history · ${navs.length} entries${rec?` · ${rec} recovered from History`:''}</summary><div class=hist>${open?histHtml(x,f):''}</div></details>`:''}</div>`}
+function urlPanel(){const f=filt();const node=SEL;const lo=node?node.i:0,hi=node?node.e:T.nodes.length;
+ let list=f?HITS.filter(h=>h.i>=lo&&h.i<hi):T.nodes.slice(lo,hi).filter(isUrl);const total=list.length;
+ if(S.order==='time')list=list.slice().sort((a,b)=>(b.t||'').localeCompare(a.t||''));
+ const head=`<div class=phead><div class=m>${node?esc(crumbs(node,null)):''}</div><h2 style="font-size:15px;margin:2px 0">${node?icon(node)+' '+esc(node.n):'Whole space'} <span class=m>${total} urls${f?' matching “'+esc(f)+'”':''}</span></h2>
+  <div class=pctl><button class="chip${S.order==='tree'?' on':''}" data-o=tree>tree order</button><button class="chip${S.order==='time'?' on':''}" data-o=time>newest first</button><button class="chip${S.order==='host'?' on':''}" data-o=host>by hostname</button>
+  ${S.order==='host'?'<span class=m>hosts:</span><button class=chip id=hostO>open</button><button class=chip id=hostC>close</button>':''}<span class=m>histories:</span><button class=chip id=histO>show</button><button class=chip id=histC>hide</button>
+  ${node&&node!==SCOPE?'<button class=chip id=scopeB title="limit the search to this node">🔍 search within this</button>':''}</div></div>`;
+ let body='';
+ if(S.order==='host'){const g=new Map();for(const x of list){const h=host(x.u);if(!g.has(h))g.set(h,[]);g.get(h).push(x)}
+  const groups=[...g.entries()].sort((a,b)=>b[1].length-a[1].length);let n=0;
+  body=groups.map(([h,xs])=>{if(n>LIMIT)return '';const rows=xs.slice(0,Math.max(0,LIMIT-n));n+=rows.length;
+   return `<details ${groups.length<=3||f?'open':''} class=hgrp><summary><b>${esc(h)}</b> <span class=m>${xs.length}</span></summary>${rows.map(x=>urlRow(x,f,node)).join('')}</details>`}).join('')}
+ else body=list.slice(0,LIMIT).map(x=>urlRow(x,f,node)).join('');
+ const more=total>LIMIT?`<div class=pager><button class=b id=moreB>show ${Math.min(300,total-LIMIT)} more (${total-LIMIT} left)</button></div>`:'';
+ $('#detail').innerHTML=head+(body||'<div class=empty>No urls here.</div>')+more;
+ $('#detail').querySelectorAll('[data-o]').forEach(b=>b.onclick=()=>{S.order=b.dataset.o;urlPanel()});
+ const fillH=d=>{const box=d.querySelector('.hist');if(d.open&&!box.childElementCount)box.innerHTML=histHtml(T.nodes[+d.dataset.h],filt())};
+ $('#detail').querySelectorAll('details.hd').forEach(d=>d.addEventListener('toggle',()=>fillH(d)));
+ const hostSet=o=>$('#detail').querySelectorAll('details.hgrp').forEach(d=>d.open=o);
+ if($('#hostO')){$('#hostO').onclick=()=>hostSet(true);$('#hostC').onclick=()=>hostSet(false)}
+ const histSet=o=>$('#detail').querySelectorAll('details.hd').forEach(d=>{const p=d.closest('details.hgrp');if(!p||p.open){d.open=o;fillH(d)}});
+ $('#histO').onclick=()=>histSet(true);$('#histC').onclick=()=>histSet(false);
+ $('#detail').querySelectorAll('.tgt').forEach(b=>b.onclick=()=>target(T.nodes[+b.dataset.g]));
+ const sb=$('#scopeB');if(sb)sb.onclick=()=>{SCOPE=node;FI=0;$('#q').focus();$('#q').select();spaceView()};
+ const mb=$('#moreB');if(mb)mb.onclick=()=>{LIMIT+=300;const y=$('#detail').scrollTop;urlPanel();$('#detail').scrollTop=y};
+ const c=$('#detail').querySelector('.url.cur');if(c)c.scrollIntoView({block:'center'});else $('#detail').scrollTop=0}
+function step(d){if(!HITS.length)return;$('#mode').value='find';FI=(FI+d+HITS.length)%HITS.length;spaceView()}
+$('#prevM').onclick=()=>step(-1);$('#nextM').onclick=()=>step(1);
+$('#mode').onchange=()=>{FI=0;spaceView()};
+$('#q').onkeydown=e=>{if(e.key==='Enter'&&S.view==='space'){e.preventDefault();step(e.shiftKey?-1:1)}};
+async function sourcesView(){const r=await api('/api/sources');$('#chips').innerHTML=`<span class=m>${r.stats?r.stats.moments+' moments · '+r.stats.items+' items':''}</span>`;
+ $('#list').innerHTML=r.sources.map(s=>`<div class=row><div class=t><span class=k>${esc(s.kind)}</span>${esc(s.label)}</div><div class=m>${day(s.imported_at)} · ${esc(JSON.stringify(s.stats))}</div><div class=u>${esc(s.origin)}${s.sha256?' · sha256 '+s.sha256.slice(0,16)+'…':''}</div></div>`).join('')||'<div class=empty>No sources yet.</div>';$('#detail').innerHTML='<div class=empty>Sources are kept verbatim under sources/; the index is rebuilt from them with <code>ownurls space reindex</code>.</div>'}
+api('/api/sources').then(r=>{$('#name').textContent=r.name||'ownurls';document.title='ownurls · '+(r.name||'')});render();
+</script></body></html>"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_query_strings() {
+        let q = parse_query("q=git+hub%2Fx&kind=&url=https%3A%2F%2Fa.b%2F%3Fc%3D1");
+        assert_eq!(q["q"], "git hub/x");
+        assert_eq!(q["kind"], "");
+        assert_eq!(q["url"], "https://a.b/?c=1");
+    }
+}
+}

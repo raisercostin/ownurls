@@ -1,0 +1,8 @@
+/target/
+*.exe
+*.pdb
+
+# Imported browser data is private
+/snapshots/
+/space/
+/s1/

@@ -1,0 +1,99 @@
+# OwnUrls
+
+**Snapshot everything Chrome knows about your tabs, without losing anything.**
+
+OwnUrls copies Chrome's own files byte for byte and decodes them into JSON. It captures every profile, window, tab group, open tab with its back/forward history, recently closed tab and window, saved (closed) tab group, bookmark and history visit. It never writes into the Chrome directory.
+
+> **Status: early release.** Tested on Chrome (Windows 10 x64, SNSS version 3) with 7 profiles, 874 open tabs, 103 saved groups and 22k bookmarks: 0 decode errors and 0 unknown session commands.
+
+## Features
+
+- **All profiles:** from `Local State`, plus any profile directory on disk that isn't listed there.
+- **Open windows → tab groups → tabs → navigation history:** for each history entry: URL, title, time, transition, referrer, HTTP status, original request URL and task ids.
+- **History kept that Chrome itself discards:** entries overwritten when you go back and then navigate somewhere new (`superseded_navigations`), entries removed by pruning (`pruned_navigations`), and tabs and windows closed during the session.
+- **Recently closed:** tabs, windows and groups from `Tabs_*`, including their history.
+- **Saved / closed tab groups:** title, color, creation and update time, tabs with URL, title and position, all from the `Sync Data` LevelDB.
+- **Other synced URLs:** other devices' open tabs (`sessions`), the reading list and sent tabs, decoded schema-less.
+- **Bookmarks:** the full original tree with every field (guid, meta_info, sync metadata), plus `*_iso` dates and a flat list with folder paths.
+- **Everything, no opt-outs:** every table of History (visits, searches typed, downloads, segments, Journeys/clusters, annotations), Shortcuts and Top Sites, plus the Favicons mappings, as JSON lines. Page state (form data, scroll position) is included for each history entry. Passwords and autofill are deliberately not imported.
+- **Lossless by design:** each source file is archived verbatim with its SHA-256. Records the decoder doesn't recognise, and bytes left over after known fields, are kept as base64.
+
+## Usage
+
+`ownurls.rs` is a single-file script. Its dependencies are `//DEPS` lines at the top, and it runs with [rbang](../2026-11-28--rbang):
+
+```bash
+rbang ownurls.rs profiles                      # list profiles
+rbang ownurls.rs import                        # all profiles -> snapshots/<timestamp>/
+rbang ownurls.rs import --profile "Profile 10" --out D:/backups/chrome
+rbang ownurls.rs decode path/to/Session_123    # decode one Session_/Tabs_ file to stdout
+```
+
+## Space: collect sources, search and browse
+
+A space is a folder that collects data sources over time. Every source is stored byte for byte. The search index is derived from the sources and can always be rebuilt.
+
+```bash
+rbang ownurls.rs space create E:/home/me/ownurls-space --name "my urls"
+rbang ownurls.rs import --space E:/home/me/ownurls-space                       # Chrome, all profiles
+rbang ownurls.rs import-session-buddy --space E:/home/me/ownurls-space E:/home/me/Downloads/*session-buddy*.json
+rbang ownurls.rs space verify E:/home/me/ownurls-space E:/home/me/Downloads/*session-buddy*.json
+rbang ownurls.rs serve --space E:/home/me/ownurls-space                        # http://127.0.0.1:8765/
+rbang ownurls.rs space reindex E:/home/me/ownurls-space                        # rebuild index.sqlite from sources/
+```
+
+```text
+<space>/space.json
+<space>/sources/chrome/<stamp>/                 one Chrome import (raw files + decoded JSON)
+<space>/sources/session-buddy/<sha12>-<name>/   one backup, copied verbatim; identical files are skipped
+<space>/index.sqlite                            moments + searchable items (FTS5); derived
+```
+
+- **Moments:** what was open at a point in time, in one format (windows → groups → tabs → history). Sources are Chrome session files, Chrome's synced other devices, and Session Buddy snapshots and collections. They're deduplicated by ID across backups.
+- **Items:** searchable records: navigations, closed tabs, saved-group tabs, bookmarks, history URLs and collection links. Each URL also gets one `seen` record: first/last time and how many moments it appeared in.
+- **`space verify`** prints `SAFE TO DELETE` for an original file only when the space holds a byte-identical copy (SHA-256 recomputed at verify time) and every collection, snapshot, window and tab of the file matches the index. Otherwise it prints `KEEP` and exits with code 3.
+- **Web UI:**
+  - *Space*: profiles → devices (this computer, synced phones and PCs, Session Buddy) → windows → groups → tabs → history, plus bookmarks, saved groups and recently closed.
+  - *Search*: full text with facets by kind.
+  - *Moments*: a timeline with earlier/later navigation.
+  - *Sources*: what's in the space.
+
+## Output
+
+```text
+snapshots/2026-11-28T19-54-20/
+  manifest.json                 # profiles, every archived file (size, mtime, sha256, status), summaries, warnings, errors
+  raw/                          # verbatim copies, same layout as the Chrome user-data dir
+  profiles/<profile dir>/
+    profile.json                # Local State entry
+    open_tabs.jsonl             # one line per open tab of the newest session: window, group, current url, history
+    sessions/Session_*.json     # full replay of each session file
+    recently_closed/Tabs_*.json
+    saved_tab_groups.json
+    sync_url_entries.jsonl
+    bookmarks.json  bookmarks_flat.jsonl
+    history_urls.jsonl  history_visits.jsonl
+```
+
+## Data model
+
+```text
+chrome
+ └─ profile
+     ├─ session file (Session_*, newest = current state)
+     │   └─ window ─┬─ tab_groups (title, color, saved_guid, tab_ids)
+     │              └─ tabs (group ref, pinned, ...) ─ navigations [index, time, url, title, ...]
+     ├─ recently closed (Tabs_*): tab | window{tabs} | group{tabs}
+     ├─ saved tab groups (sync store): group{tabs}
+     ├─ bookmarks tree
+     └─ history urls + visits
+```
+
+A tab group belongs to a window, and each tab points to its group. A group can be open (in a window), saved/closed (in the sync store, linked to an open group by `saved_guid`), or recently closed (`Tabs_*`).
+
+## Known limitations
+
+- **Chrome stores only about 7 history entries per tab on disk.** When it rewrites a session file it keeps the selected entry and up to 6 entries around it. The longer back list you see in a tab exists only in memory and is lost when Chrome restarts. Run `ownurls import` regularly: each snapshot keeps what was on disk at that moment, and `history_visits.jsonl` has the complete visit log, though it isn't linked to tabs.
+- **Chrome locks its current `Session_*`/`Tabs_*` files** while it runs. The manifest marks them `locked`, and the previous file is decoded instead. Chrome rotates these files every few minutes, so the previous one is usually recent. To capture the current one, close Chrome first.
+- Saved-group and sync decoding infers fields from Chrome's protobuf field numbers. The generic decoded tree is always included next to the interpreted fields.
+- Encrypted SNSS files (versions 2 and 4) are archived but not decoded.
