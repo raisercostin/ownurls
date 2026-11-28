@@ -2,7 +2,7 @@
 
 - [ ] `act01` Lossless Chrome browser-state import in Rust #status/open
   - [x] `act35` Icons, Journeys, tabs from History, merged searches, identical-data dedup #status/closed
-  - [ ] `act34` Lazy tree: load containers only, fetch urls per node and search on the server #doing/actor01 #lease-start/1795903568 #lease-duration/PT1H #status/doing
+  - [x] `act34` Lazy tree: load containers only, fetch urls per node and search on the server #status/closed
   - [ ] `act33` gc per-source report and --mark showing duplicates as base and mirrors #status/open
   - [ ] `act32` Host ownurls on CapRover via ownurls host caprover #status/open
   - [x] `act31` Take all data by default and decode searches, downloads, shortcuts, top sites #status/closed
@@ -205,6 +205,7 @@
 - 2026-11-29T00:01:51+02 #actor/actor01 created title="Lazy tree: load containers only, fetch urls per node and search on the server"
 - 2026-11-29T00:01:51+02 #actor/actor01 moved parent="act01"
 - 2026-11-29T00:06:08+02 #actor/actor01 started duration="PT1H" expires-unix="1795907168"
+- 2026-11-29T00:10:07+02 #actor/actor01 closed reason="Lazy UI: /api/tree sends containers only (1.08 MB vs 60 MB), /api/urls pages urls per node (tree/time/host order, focus page), /api/nav loads a url's history on demand, /api/hits counts per container and ordered hits; all answer in 2-42 ms; flat view cached in memory, tree cached on disk; unit test"
 
 ### act35
 - 2026-11-29T00:01:52+02 #actor/actor01 created title="Icons, Journeys, tabs from History, merged searches, identical-data dedup"

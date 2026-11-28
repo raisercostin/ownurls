@@ -4491,6 +4491,234 @@ pub fn write(dir: &std::path::Path) -> std::io::Result<()> {
 }
 }
 
+
+pub mod treeview {
+//! Server-side view of the space tree, so the browser loads only what it shows:
+//! containers for the tree, one page of urls for the selected node, a url's history on demand,
+//! and search hits computed here.
+
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+/// Leaf kinds shown as urls in the right panel; `nav` entries are their history.
+pub const URL_KINDS: [&str; 7] = ["tab", "bookmark", "visit", "search", "download", "shortcut", "top_site"];
+
+pub struct Node {
+    pub k: String,
+    pub n: String,
+    pub u: Option<String>,
+    pub t: Option<String>,
+    pub m: Option<String>,
+    pub parent: Option<usize>,
+    /// End of this node's subtree in pre-order (exclusive).
+    pub end: usize,
+    pub kids: Vec<usize>,
+    /// Urls in the subtree.
+    pub cnt: usize,
+    /// Lowercase text searched: own name/url, plus history entries for urls.
+    pub q: String,
+    pub profile: usize,
+}
+
+pub struct Flat {
+    pub nodes: Vec<Node>,
+    pub roots: Vec<usize>,
+    pub profiles: Vec<String>,
+    pub source: Option<String>,
+}
+
+fn is_url(k: &str) -> bool {
+    URL_KINDS.contains(&k)
+}
+
+fn is_box(k: &str) -> bool {
+    !is_url(k) && k != "nav"
+}
+
+impl Flat {
+    pub fn from_tree(tree: &Value) -> Flat {
+        let mut f = Flat { nodes: Vec::new(), roots: Vec::new(), profiles: Vec::new(), source: tree["source"].as_str().map(str::to_string) };
+        for r in tree["roots"].as_array().into_iter().flatten() {
+            let profile = r["m"].as_str().and_then(|m| m.strip_prefix("Chrome profile ")).unwrap_or("").to_string();
+            f.profiles.push(profile);
+            let p = f.profiles.len() - 1;
+            let id = f.add(r, None, p);
+            f.roots.push(id);
+        }
+        f
+    }
+
+    fn add(&mut self, v: &Value, parent: Option<usize>, profile: usize) -> usize {
+        let s = |k: &str| v[k].as_str().filter(|x| !x.is_empty()).map(str::to_string);
+        let k = s("k").unwrap_or_default();
+        let n = v["n"].as_str().unwrap_or("").to_string();
+        let mut q = format!("{} {}", n, s("u").unwrap_or_default()).to_lowercase();
+        if is_url(&k) {
+            for c in v["c"].as_array().into_iter().flatten() {
+                q.push(' ');
+                q.push_str(&format!("{} {}", c["n"].as_str().unwrap_or(""), c["u"].as_str().unwrap_or("")).to_lowercase());
+            }
+        }
+        let id = self.nodes.len();
+        self.nodes.push(Node { k: k.clone(), n, u: s("u"), t: s("t"), m: s("m"), parent, end: 0, kids: Vec::new(), cnt: usize::from(is_url(&k)), q, profile });
+        for c in v["c"].as_array().into_iter().flatten() {
+            let cid = self.add(c, Some(id), profile);
+            self.nodes[id].kids.push(cid);
+            self.nodes[id].cnt += self.nodes[cid].cnt;
+        }
+        self.nodes[id].end = self.nodes.len();
+        id
+    }
+
+    /// Containers only, nested, for the tree.
+    pub fn containers(&self) -> Value {
+        fn box_json(f: &Flat, i: usize) -> Value {
+            let n = &f.nodes[i];
+            let kids: Vec<Value> = n.kids.iter().filter(|&&c| is_box(&f.nodes[c].k)).map(|&c| box_json(f, c)).collect();
+            let mut o = json!({"i": i, "k": n.k, "n": n.n, "cnt": n.cnt});
+            if let Some(m) = &n.m {
+                o["m"] = json!(m);
+            }
+            if !kids.is_empty() {
+                o["c"] = Value::Array(kids);
+            }
+            o
+        }
+        json!({"source": self.source, "roots": self.roots.iter().map(|&r| box_json(self, r)).collect::<Vec<_>>()})
+    }
+
+    /// Urls matching `q` in pre-order. A container whose name matches contributes all its urls.
+    /// `scope` limits the search to one subtree (the scope's own name does not count as a match).
+    pub fn hits(&self, q: &str, scope: Option<usize>) -> Vec<usize> {
+        let q = q.to_lowercase();
+        let (lo, hi) = scope.map(|s| (s, self.nodes[s].end)).unwrap_or((0, self.nodes.len()));
+        let mut out = Vec::new();
+        let mut i = lo;
+        while i < hi {
+            let n = &self.nodes[i];
+            if is_box(&n.k) && Some(i) != scope && n.n.to_lowercase().contains(&q) {
+                out.extend((i..n.end).filter(|&j| is_url(&self.nodes[j].k)));
+                i = n.end;
+                continue;
+            }
+            if is_url(&n.k) && n.q.contains(&q) {
+                out.push(i);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Hit counts per container and the ordered hits (url, its container) for find mode.
+    pub fn hits_json(&self, q: &str, scope: Option<usize>) -> Value {
+        let hits = self.hits(q, scope);
+        let mut counts: HashMap<usize, usize> = HashMap::new();
+        for &h in &hits {
+            let mut p = self.nodes[h].parent;
+            while let Some(x) = p {
+                *counts.entry(x).or_default() += 1;
+                p = self.nodes[x].parent;
+            }
+        }
+        let order: Vec<Value> = hits.iter().take(20_000).map(|&h| json!([h, self.nodes[h].parent])).collect();
+        json!({"total": hits.len(), "counts": counts.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(), "order": order})
+    }
+
+    fn host(u: &str) -> String {
+        u.split('/').nth(2).unwrap_or("(no host)").to_string()
+    }
+
+    fn crumbs(&self, i: usize, stop: Option<usize>) -> String {
+        let mut parts = Vec::new();
+        let mut p = self.nodes[i].parent;
+        while let Some(x) = p {
+            if Some(x) == stop {
+                break;
+            }
+            parts.push(self.nodes[x].n.as_str());
+            p = self.nodes[x].parent;
+        }
+        parts.reverse();
+        parts.join(" › ")
+    }
+
+    /// One page of urls under `node` (all when None), filtered by `q`, in tree / time / host order.
+    /// With `focus`, the page containing that url is returned.
+    pub fn urls(&self, node: Option<usize>, q: &str, scope: Option<usize>, order: &str, offset: usize, limit: usize, focus: Option<usize>) -> Value {
+        let (lo, hi) = node.map(|s| (s, self.nodes[s].end)).unwrap_or((0, self.nodes.len()));
+        let mut list: Vec<usize> = if q.is_empty() { (lo..hi).filter(|&i| is_url(&self.nodes[i].k)).collect() } else { self.hits(q, scope).into_iter().filter(|&i| i >= lo && i < hi).collect() };
+        match order {
+            "time" => list.sort_by(|a, b| self.nodes[*b].t.cmp(&self.nodes[*a].t)),
+            "host" => list.sort_by_key(|&i| (Self::host(self.nodes[i].u.as_deref().unwrap_or("")), i)),
+            _ => {}
+        }
+        let mut hosts: Vec<(String, usize)> = Vec::new();
+        if order == "host" {
+            for &i in &list {
+                let h = Self::host(self.nodes[i].u.as_deref().unwrap_or(""));
+                match hosts.last_mut() {
+                    Some((last, n)) if *last == h => *n += 1,
+                    _ => hosts.push((h, 1)),
+                }
+            }
+        }
+        let offset = focus.and_then(|f| list.iter().position(|&i| i == f)).map(|p| p / limit * limit).unwrap_or(offset);
+        let rows: Vec<Value> = list
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(|&i| {
+                let n = &self.nodes[i];
+                let navs = n.kids.len();
+                let rec = n.kids.iter().filter(|&&c| self.nodes[c].m.as_deref() == Some("from History")).count();
+                json!({"i": i, "k": n.k, "n": n.n, "u": n.u, "t": n.t, "m": n.m, "crumbs": self.crumbs(i, node), "navs": navs, "rec": rec,
+                       "profile": self.profiles.get(n.profile), "host": Self::host(n.u.as_deref().unwrap_or(""))})
+            })
+            .collect();
+        json!({"total": list.len(), "offset": offset, "rows": rows, "hosts": hosts})
+    }
+
+    /// History entries of one url.
+    pub fn nav(&self, i: usize) -> Value {
+        let Some(n) = self.nodes.get(i) else { return json!([]) };
+        Value::Array(n.kids.iter().map(|&c| { let x = &self.nodes[c]; json!({"n": x.n, "u": x.u, "t": x.t, "m": x.m}) }).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_tree_pages_and_hits() {
+        let tree = json!({"source": "s", "roots": [{"k": "profile", "n": "P", "m": "Chrome profile Default", "c": [
+            {"k": "window", "n": "Main", "c": [
+                {"k": "group", "n": "work", "c": [{"k": "tab", "n": "A", "u": "https://a.ro/x", "t": "2026-01-02", "c": [
+                    {"k": "nav", "n": "old", "u": "https://old.ro/", "m": "from History"}, {"k": "nav", "n": "A", "u": "https://a.ro/x", "m": "current"}]}]},
+                {"k": "tab", "n": "B", "u": "https://b.com/y", "t": "2026-01-03"}]}]}]});
+        let f = Flat::from_tree(&tree);
+        let c = f.containers();
+        assert_eq!(c["roots"][0]["cnt"], 2);
+        assert_eq!(c["roots"][0]["c"][0]["c"][0]["n"], "work");
+        assert!(c["roots"][0]["c"][0]["c"][0].get("c").is_none(), "urls are not in the container tree");
+        // A container name match brings its urls; history text matches the tab.
+        assert_eq!(f.hits("wor", None).len(), 1);
+        assert_eq!(f.hits("old.ro", None).len(), 1);
+        let r = f.urls(None, "", None, "time", 0, 10, None);
+        assert_eq!(r["rows"][0]["n"], "B");
+        assert_eq!(r["rows"][1]["rec"], 1);
+        assert_eq!(r["rows"][1]["profile"], "Default");
+        assert_eq!(r["rows"][1]["crumbs"], "P › Main › work");
+        let h = f.urls(None, "", None, "host", 0, 10, None);
+        assert_eq!(h["hosts"][0][0], "a.ro");
+        let a = r["rows"][1]["i"].as_u64().unwrap() as usize;
+        assert_eq!(f.nav(a).as_array().unwrap().len(), 2);
+        let p = f.urls(None, "", None, "tree", 0, 1, Some(a + 3));
+        assert_eq!(p["offset"], 1, "focus selects the page that holds the url");
+    }
+}
+}
+
 pub mod server {
 //! Minimal std HTTP server (localhost only) with a JSON API and one embedded page.
 
@@ -4588,6 +4816,24 @@ fn handle(space_root: &std::path::Path, mut stream: TcpStream) -> Result<()> {
         "/api/url" => space::url_detail(&c, &get("url")),
         "/api/moments" => space::moments(&c, &get("source"), &get("type"), num("limit", 100).min(1000), num("offset", 0)),
         "/api/moment" => space::moment(&c, num("id", 0)),
+        "/api/tree" => {
+            let v = cached_view(&space, &c)?;
+            return Ok(respond(&mut stream, "200 OK", "application/json", v.containers.as_bytes())?);
+        }
+        "/api/urls" => {
+            let v = cached_view(&space, &c)?;
+            let id = |k: &str| q.get(k).and_then(|x| x.parse::<usize>().ok()).filter(|&i| i < v.flat.nodes.len());
+            Ok(v.flat.urls(id("node"), &get("q"), id("scope"), &get("order"), num("offset", 0).max(0) as usize, num("limit", 300).clamp(1, 2000) as usize, id("focus")))
+        }
+        "/api/nav" => {
+            let v = cached_view(&space, &c)?;
+            Ok(v.flat.nav(num("node", -1).max(0) as usize))
+        }
+        "/api/hits" => {
+            let v = cached_view(&space, &c)?;
+            let scope = q.get("scope").and_then(|x| x.parse::<usize>().ok()).filter(|&i| i < v.flat.nodes.len());
+            Ok(if get("q").is_empty() { json!({"total": 0, "counts": {}, "order": []}) } else { v.flat.hits_json(&get("q"), scope) })
+        }
         "/api/fulltree" => {
             let body = cached_tree(&space, &c)?;
             return Ok(respond(&mut stream, "200 OK", "application/json", body.as_bytes())?);
@@ -4663,6 +4909,31 @@ fn cached_tree(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::Arc
     Ok(v)
 }
 
+pub struct View {
+    pub flat: crate::treeview::Flat,
+    pub containers: String,
+}
+
+/// Flat tree view for the lazy UI, rebuilt only when the index changes.
+fn cached_view(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::Arc<View>> {
+    use std::sync::{Arc, Mutex};
+    static VIEW: Mutex<Option<(String, Arc<View>)>> = Mutex::new(None);
+    let key = format!("{:?}|{:?}", space.latest_chrome(), std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok());
+    let mut guard = VIEW.lock().unwrap();
+    if let Some((k, v)) = guard.as_ref() {
+        if *k == key {
+            return Ok(v.clone());
+        }
+    }
+    let body = cached_tree(space, c)?;
+    let tree: Value = serde_json::from_str(&body)?;
+    let flat = crate::treeview::Flat::from_tree(&tree);
+    let containers = flat.containers().to_string();
+    let v = Arc::new(View { flat, containers });
+    *guard = Some((key, v.clone()));
+    Ok(v)
+}
+
 pub fn serve(space_root: &std::path::Path, port: u16) -> Result<()> {
     Space::open(space_root)?;
     let listener = TcpListener::bind(("127.0.0.1", port))?;
@@ -4671,9 +4942,9 @@ pub fn serve(space_root: &std::path::Path, port: u16) -> Result<()> {
     let root = space_root.to_path_buf();
     std::thread::spawn(move || {
         let t = std::time::Instant::now();
-        let r = Space::open(&root).and_then(|s| { let c = s.connect()?; cached_tree(&s, &c).map(|v| v.len()) });
+        let r = Space::open(&root).and_then(|s| { let c = s.connect()?; cached_view(&s, &c).map(|v| (v.flat.nodes.len(), v.containers.len())) });
         match r {
-            Ok(n) => eprintln!("ownurls: tree ready ({n} bytes) in {:.2}s", t.elapsed().as_secs_f64()),
+            Ok((n, b)) => eprintln!("ownurls: tree ready: {n} nodes, containers {b} bytes, in {:.2}s", t.elapsed().as_secs_f64()),
             Err(e) => eprintln!("ownurls: tree failed: {e:#}"),
         }
     });
@@ -4731,7 +5002,7 @@ const api=async(p,o={})=>{const u=new URL(p,location);for(const[k,v]of Object.en
 const S={view:'space',kind:'',offset:0,mtype:''};const day=t=>t?t.replace('T',' ').slice(0,16):'';
 function tabs(v){$('#treeCtl').style.display=v==='space'?'':'none';for(const b of ['Space','Search','Moments','Sources'])$('#t'+b).classList.toggle('on',v===b.toLowerCase());S.view=v;S.offset=0;render()}
 $('#tSpace').onclick=()=>tabs('space');$('#tSearch').onclick=()=>tabs('search');$('#tMoments').onclick=()=>tabs('moments');$('#tSources').onclick=()=>tabs('sources');
-let timer;$('#q').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>{S.offset=0;if(S.view==='space'){FI=0;LIMIT=300;return spaceView()}if(S.view!=='search')tabs('search');else render()},180)};
+let timer;$('#q').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>{S.offset=0;if(S.view==='space'){FI=0;OFF=0;return spaceView()}if(S.view!=='search')tabs('search');else render()},180)};
 $('#src').onchange=$('#sort').onchange=()=>{S.offset=0;render()};
 async function render(){if(S.view==='space')return spaceView();if(S.view==='search')return search();if(S.view==='moments')return momentsList();return sourcesView()}
 async function search(){const r=await api('/api/search',{q:$('#q').value,kind:S.kind,source:$('#src').value,sort:$('#sort').value,offset:S.offset,limit:50});
@@ -4768,79 +5039,68 @@ async function momentDetail(id){const m=await api('/api/moment',{id});S.last=()=
  $('#detail').innerHTML=`<h2 style="font-size:15px">${day(m.time)} · ${esc(m.title)}</h2><div class=m>${esc(m.type)} · ${esc(m.source)}${f?' · filtered by “'+esc(f)+'”':''}</div>${nav}${renderWindows(m.windows)}${nav}`;
  $('#detail').querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>momentDetail(+b.dataset.go));$('#detail').scrollTop=0}
 const ICON={profile:'👤',device:'🖥️',window:'🪟',group:'🏷️',nogroup:'▫️',tab:'📄',nav:'↳',saved_groups:'🗃️',saved_group:'🏷️',bookmarks:'⭐',folder:'📁',bookmark:'🔖',recently_closed:'↩️',closed:'🗑️',collections:'📚',collection:'📚',history:'🕘',hdevice:'🖥️',month:'🗓️',day:'📅',visit:'🕘',searchs:'🔎',search:'🔎',htabs:'🗂️',hwindow:'🪟',journeys:'🧭',journey:'🧭',downloads:'⬇️',download:'⬇️',shortcuts:'⌨️',shortcut:'⌨️',top_sites:'🏆',top_site:'🏆'};
-const icon=n=>n.k==='device'&&/^(phone|tablet)/.test(n.m||'')?'📱':n.k==='saved_group'?(/· open/.test(n.m)?'🟢':'⚪'):(ICON[n.k]||'•');
-const URLK=new Set(['tab','bookmark','visit','search','download','shortcut','top_site']);const isUrl=n=>URLK.has(n.k);const isBox=n=>!isUrl(n)&&n.k!=='nav';
-let T=null;const OPEN=new Set();let SEL=null;let SCOPE=null;let FI=0;let HITS=[];let CUR=null;let LIMIT=300;S.order='tree';
-async function loadTree(){if(T)return T;$('#list').innerHTML='<div class=empty>Loading tree…</div>';const r=await api('/api/fulltree');const nodes=[];
- const walk=(n,p,d)=>{n.i=nodes.length;n.p=p;n.d=d;n.s=((n.n||'')+' '+(n.u||'')).toLowerCase();nodes.push(n);(n.c||[]).forEach(c=>walk(c,n,d+1));n.e=nodes.length;
-  n.q=n.k==='tab'?n.s+' '+(n.c||[]).map(c=>c.s).join(' '):n.s;n.cnt=isUrl(n)?1:(n.c||[]).reduce((a,c)=>a+c.cnt,0)};
- r.roots.forEach(n=>walk(n,null,0));r.roots.forEach(n=>OPEN.add(n.i));T={nodes,roots:r.roots,source:r.source};return T}
-const crumbs=(n,from)=>{const a=[];for(let x=n.p;x&&x!==from;x=x.p)a.unshift(x.n);return a.join(' › ')};
+const icon=n=>n.k==='device'&&/^(phone|tablet)/.test(n.m||'')?'📱':n.k==='saved_group'?(/· open/.test(n.m||'')?'🟢':'⚪'):(ICON[n.k]||'•');
+let T=null;const OPEN=new Set();let SEL=null;let SCOPE=null;let FI=0;let HIT=null;let HQ=null;let CUR=null;let LIMIT=300;let OFF=0;S.order='tree';
+// The tree holds containers only; urls, histories and search hits come from the server.
+async function loadTree(){if(T)return T;$('#list').innerHTML='<div class=empty>Loading tree…</div>';const r=await api('/api/tree');const byId=new Map();
+ const walk=(n,p,d)=>{n.p=p;n.d=d;byId.set(n.i,n);(n.c||[]).forEach(c=>walk(c,n,d+1))};r.roots.forEach(n=>walk(n,null,0));r.roots.forEach(n=>OPEN.add(n.i));T={roots:r.roots,byId,source:r.source};return T}
+const pathOf=n=>{const a=[];for(let x=n;x;x=x.p)a.unshift(x.n);return a.join(' › ')};
 function mark(text,f){text=String(text??'');if(!f)return esc(text);const i=text.toLowerCase().indexOf(f);return i<0?esc(text):esc(text.slice(0,i))+'<mark>'+esc(text.slice(i,i+f.length))+'</mark>'+esc(text.slice(i+f.length))}
-// Hits: url nodes matching the text (own text or history), plus every url under a container whose name matches.
-function computeHits(f){const out=[];if(!f)return out;const lo=SCOPE?SCOPE.i:0,hi=SCOPE?SCOPE.e:T.nodes.length;
- for(let i=lo;i<hi;i++){const x=T.nodes[i];if(isBox(x)&&x!==SCOPE&&x.s.includes(f)){for(let j=x.i;j<x.e;j++)if(isUrl(T.nodes[j]))out.push(T.nodes[j]);i=x.e-1}else if(isUrl(x)&&x.q.includes(f))out.push(x)}return out}
-async function spaceView(){await loadTree();S.last=spaceView;const f=filt();const find=$('#mode').value==='find';HITS=computeHits(f);
- const hitCount=new Map();if(f)for(const h of HITS)for(let x=h.p;x;x=x.p)hitCount.set(x.i,(hitCount.get(x.i)||0)+1);
- CUR=null;if(find&&HITS.length){FI=Math.min(FI,HITS.length-1);CUR=HITS[FI];for(let x=CUR.p;x;x=x.p){OPEN.add(x.i);OPEN.delete(-1-x.i)}SEL=CUR.p}
- $('#mpos').textContent=f?(find?(HITS.length?`${FI+1}/${HITS.length}`:'0/0'):`${HITS.length} urls`):'';
+async function getHits(f){const key=f+'|'+(SCOPE?SCOPE.i:'');if(HQ!==key){HIT=f?await api('/api/hits',{q:f,scope:SCOPE?SCOPE.i:''}):null;HQ=key}return HIT}
+async function spaceView(){await loadTree();S.last=spaceView;const f=filt();const find=$('#mode').value==='find';const h=await getHits(f);
+ CUR=null;if(find&&h&&h.order.length){FI=Math.min(FI,h.order.length-1);const [leaf,box]=h.order[FI];CUR=leaf;const b=T.byId.get(box);for(let x=b;x;x=x.p){OPEN.add(x.i);OPEN.delete(-1-x.i)}SEL=b;OFF=0}
+ $('#mpos').textContent=f&&h?(find?(h.order.length?`${FI+1}/${h.total}`:'0/0'):`${h.total} urls`):'';
  const scope=SCOPE?` <button class=chip id=scopeX title="search the whole space again">within: ${esc(SCOPE.n)} ✕</button>`:'';
- $('#chips').innerHTML=(f?`<span class=m>${HITS.length} urls match${find?' · Enter / ‹ › step through them':''}</span>`:`<span class=m>tree: profile → device → window → group · bookmarks · saved groups (🟢 open / ⚪ closed) · recently closed · urls on the right · import ${esc(T.source||'')}</span>`)+scope;
+ $('#chips').innerHTML=(f&&h?`<span class=m>${h.total} urls match${find?' · Enter / ‹ › step through them':''}</span>`:`<span class=m>tree: profile → device → window → group · bookmarks · saved groups (🟢 open / ⚪ closed) · history · urls on the right · import ${esc(T.source||'')}</span>`)+scope;
  const sx=$('#scopeX');if(sx)sx.onclick=()=>{SCOPE=null;FI=0;spaceView()};
- const out=[];const filtering=f&&!find;
- const render=n=>{if(!isBox(n))return;if(filtering&&!hitCount.has(n.i))return;const kids=(n.c||[]).filter(isBox).filter(c=>!filtering||hitCount.has(c.i));
-  const open=OPEN.has(n.i)||(filtering&&!OPEN.has(-1-n.i));const cnt=f?`${hitCount.get(n.i)||0}/${n.cnt}`:n.cnt;
+ const counts=h?h.counts:null;const filtering=f&&!find;const out=[];
+ const render=n=>{if(filtering&&!counts[n.i])return;const kids=(n.c||[]).filter(c=>!filtering||counts[c.i]);
+  const open=OPEN.has(n.i)||(filtering&&!OPEN.has(-1-n.i));const cnt=f&&counts?`${counts[n.i]||0}/${n.cnt}`:n.cnt;
   out.push(`<div class="tn${SEL===n?' sel':''}${SCOPE===n?' scope':''}" data-i=${n.i} style="padding-left:${8+n.d*16}px"><span class=tg data-t=${n.i}>${kids.length?(open?'▾':'▸'):'&nbsp;'}</span>${icon(n)} ${mark(n.n,f)} <span class=m>${cnt} · ${esc(n.m||'')}</span></div>`);
   if(open)kids.forEach(render)};
  T.roots.forEach(render);
  $('#list').innerHTML=out.join('')||'<div class=empty>No matches.</div>';
- $('#list').querySelectorAll('.tn').forEach(el=>el.onclick=e=>{const n=T.nodes[+el.dataset.i];
+ $('#list').querySelectorAll('.tn').forEach(el=>el.onclick=e=>{const n=T.byId.get(+el.dataset.i);
   if(e.target.dataset.t!==undefined){if(OPEN.has(n.i)){OPEN.delete(n.i);OPEN.add(-1-n.i)}else{OPEN.add(n.i);OPEN.delete(-1-n.i)}return spaceView()}
-  SEL=n;LIMIT=300;$('#list').querySelectorAll('.tn.sel').forEach(x=>x.classList.remove('sel'));el.classList.add('sel');urlPanel()});
- urlPanel();if(CUR){const el=$('#list').querySelector(`[data-i="${SEL.i}"]`);if(el)el.scrollIntoView({block:'nearest'})}}
-function profileOf(n){let r=n;while(r.p)r=r.p;const m=/^Chrome profile (.+)$/.exec(r.m||'');return m?m[1]:''}
-let FOCUS_ID=0;function toast(t){let el=$('#toast');if(!el){el=document.createElement('div');el.id='toast';document.body.appendChild(el)}el.textContent=t;el.style.opacity=1;clearTimeout(el._t);el._t=setTimeout(()=>el.style.opacity=0,3500)}
-// 🎯: focus the open tab through the "ownurls focus" extension, else open it in the node's profile.
-async function target(n){const url=n.u,prof=profileOf(n);
- if(document.documentElement.dataset.ownurlsExtension){const id=++FOCUS_ID;
-  const r=await new Promise(res=>{const h=e=>{if(e.data&&e.data.type==='ownurls-focus-result'&&e.data.id===id){removeEventListener('message',h);res(e.data)}};addEventListener('message',h);postMessage({type:'ownurls-focus',url,id},'*');setTimeout(()=>{removeEventListener('message',h);res({found:false,timeout:true})},2000)});
-  if(r.found)return toast('Focused the open tab in Chrome');}
- const r=await fetch('/api/open?'+new URLSearchParams({profile:prof,url}),{method:'POST',headers:{'X-Ownurls':'1'}}).then(r=>r.json()).catch(e=>({error:String(e)}));
- toast(r.error?('Could not open: '+r.error):(document.documentElement.dataset.ownurlsExtension?'Not open in this profile; opened':'Opened')+` in Chrome profile ${prof||'(default)'}`+(document.documentElement.dataset.ownurlsExtension?'':' · install the ownurls focus extension to focus open tabs'))}
-function host(u){try{return new URL(u).hostname||u.split(':')[0]}catch(e){return '(no host)'}}
-function histHtml(x,f){return (x.c||[]).map(c=>`<div class="${c.m==='current'?'cur':''}">${day(c.t)} <a href="${esc(c.u)}" target=_blank rel=noopener>${mark(c.n||c.u,f)}</a>${c.m==='from History'?' <span class=m>· from History</span>':''}</div>`).join('')}
-function urlRow(x,f,from){const navs=(x.c||[]);let rec=0;for(const c of navs)if(c.m==='from History')rec++;
- const open=x===CUR||(f&&navs.some(c=>c.s.includes(f)));
- return `<div class="url${x===CUR?' cur':''}" data-i=${x.i}><img class=fav loading=lazy alt="" src="/api/icon?${new URLSearchParams({profile:profileOf(x),url:x.u})}" onerror="this.style.visibility='hidden'"><button class=tgt data-g=${x.i} title="focus in Chrome if open, else open it in profile ${esc(profileOf(x))}">🎯</button>${icon(x)} <a href="${esc(x.u)}" target=_blank rel=noopener>${mark(x.n||x.u,f)}</a>${x.m?` <span class=m>${esc(x.m)}</span>`:''}${x.t?` <span class=m>${day(x.t)}</span>`:''}
-  <div class=u>${mark(x.u,f)}</div><div class=m>${esc(crumbs(x,from))}</div>
-  ${navs.length>1?`<details class=hd data-h=${x.i} ${open?'open':''}><summary class=m>history · ${navs.length} entries${rec?` · ${rec} recovered from History`:''}</summary><div class=hist>${open?histHtml(x,f):''}</div></details>`:''}</div>`}
-function urlPanel(){const f=filt();const node=SEL;const lo=node?node.i:0,hi=node?node.e:T.nodes.length;
- let list=f?HITS.filter(h=>h.i>=lo&&h.i<hi):T.nodes.slice(lo,hi).filter(isUrl);const total=list.length;
- if(S.order==='time')list=list.slice().sort((a,b)=>(b.t||'').localeCompare(a.t||''));
- const head=`<div class=phead><div class=m>${node?esc(crumbs(node,null)):''}</div><h2 style="font-size:15px;margin:2px 0">${node?icon(node)+' '+esc(node.n):'Whole space'} <span class=m>${total} urls${f?' matching “'+esc(f)+'”':''}</span></h2>
+  SEL=n;OFF=0;CUR=null;$('#list').querySelectorAll('.tn.sel').forEach(x=>x.classList.remove('sel'));el.classList.add('sel');urlPanel()});
+ await urlPanel();if(CUR&&SEL){const el=$('#list').querySelector(`[data-i="${SEL.i}"]`);if(el)el.scrollIntoView({block:'nearest'})}}
+function histHtml(list,f){return list.map(c=>`<div class="${c.m==='current'?'cur':''}">${day(c.t)} <a href="${esc(c.u)}" target=_blank rel=noopener>${mark(c.n||c.u,f)}</a>${c.m&&c.m!=='current'?` <span class=m>· ${esc(c.m)}</span>`:''}</div>`).join('')}
+function urlRow(x,f){return `<div class="url${x.i===CUR?' cur':''}" data-i=${x.i}><img class=fav loading=lazy alt="" src="/api/icon?${new URLSearchParams({profile:x.profile||'',url:x.u||''})}" onerror="this.style.visibility='hidden'"><button class=tgt data-u="${esc(x.u)}" data-p="${esc(x.profile||'')}" title="focus in Chrome if open, else open it in profile ${esc(x.profile||'')}">🎯</button>${icon(x)} <a href="${esc(x.u)}" target=_blank rel=noopener>${mark(x.n||x.u,f)}</a>${x.m?` <span class=m>${esc(x.m)}</span>`:''}${x.t?` <span class=m>${day(x.t)}</span>`:''}
+  <div class=u>${mark(x.u,f)}</div><div class=m>${esc(x.crumbs)}</div>
+  ${x.navs>1?`<details class=hd data-h=${x.i}><summary class=m>history · ${x.navs} entries${x.rec?` · ${x.rec} recovered from History`:''}</summary><div class=hist></div></details>`:''}</div>`}
+async function urlPanel(){const f=filt();const node=SEL;
+ const r=await api('/api/urls',{node:node?node.i:'',q:f,scope:SCOPE?SCOPE.i:'',order:S.order,offset:OFF,limit:LIMIT,focus:CUR??''});
+ if(r.error){$('#detail').innerHTML='<div class=empty>'+esc(r.error)+'</div>';return}OFF=r.offset;
+ const page=r.total>LIMIT?`<div class=pctl><span class=m>${r.offset+1}–${Math.min(r.offset+LIMIT,r.total)} of ${r.total}</span>${r.offset?'<button class=chip id=pgP>← previous</button>':''}${r.offset+LIMIT<r.total?'<button class=chip id=pgN>next →</button>':''}</div>`:'';
+ const head=`<div class=phead><div class=m>${node?esc(pathOf(node.p)):''}</div><h2 style="font-size:15px;margin:2px 0">${node?icon(node)+' '+esc(node.n):'Whole space'} <span class=m>${r.total} urls${f?' matching “'+esc(f)+'”':''}</span></h2>
   <div class=pctl><button class="chip${S.order==='tree'?' on':''}" data-o=tree>tree order</button><button class="chip${S.order==='time'?' on':''}" data-o=time>newest first</button><button class="chip${S.order==='host'?' on':''}" data-o=host>by hostname</button>
   ${S.order==='host'?'<span class=m>hosts:</span><button class=chip id=hostO>open</button><button class=chip id=hostC>close</button>':''}<span class=m>histories:</span><button class=chip id=histO>show</button><button class=chip id=histC>hide</button>
-  ${node&&node!==SCOPE?'<button class=chip id=scopeB title="limit the search to this node">🔍 search within this</button>':''}</div></div>`;
- let body='';
- if(S.order==='host'){const g=new Map();for(const x of list){const h=host(x.u);if(!g.has(h))g.set(h,[]);g.get(h).push(x)}
-  const groups=[...g.entries()].sort((a,b)=>b[1].length-a[1].length);let n=0;
-  body=groups.map(([h,xs])=>{if(n>LIMIT)return '';const rows=xs.slice(0,Math.max(0,LIMIT-n));n+=rows.length;
-   return `<details ${groups.length<=3||f?'open':''} class=hgrp><summary><b>${esc(h)}</b> <span class=m>${xs.length}</span></summary>${rows.map(x=>urlRow(x,f,node)).join('')}</details>`}).join('')}
- else body=list.slice(0,LIMIT).map(x=>urlRow(x,f,node)).join('');
- const more=total>LIMIT?`<div class=pager><button class=b id=moreB>show ${Math.min(300,total-LIMIT)} more (${total-LIMIT} left)</button></div>`:'';
- $('#detail').innerHTML=head+(body||'<div class=empty>No urls here.</div>')+more;
- $('#detail').querySelectorAll('[data-o]').forEach(b=>b.onclick=()=>{S.order=b.dataset.o;urlPanel()});
- const fillH=d=>{const box=d.querySelector('.hist');if(d.open&&!box.childElementCount)box.innerHTML=histHtml(T.nodes[+d.dataset.h],filt())};
+  ${node&&node!==SCOPE?'<button class=chip id=scopeB title="limit the search to this node">🔍 search within this</button>':''}</div>${page}</div>`;
+ let body;
+ if(S.order==='host'){const total=new Map(r.hosts.map(([h,n])=>[h,n]));const groups=[];for(const x of r.rows){const g=groups.at(-1);if(g&&g.h===x.host)g.rows.push(x);else groups.push({h:x.host,rows:[x]})}
+  body=groups.map(g=>`<details ${groups.length<=3||f?'open':''} class=hgrp><summary><b>${esc(g.h)}</b> <span class=m>${total.get(g.h)||g.rows.length}</span></summary>${g.rows.map(x=>urlRow(x,f)).join('')}</details>`).join('')}
+ else body=r.rows.map(x=>urlRow(x,f)).join('');
+ $('#detail').innerHTML=head+(body||'<div class=empty>No urls here.</div>');
+ $('#detail').querySelectorAll('[data-o]').forEach(b=>b.onclick=()=>{S.order=b.dataset.o;OFF=0;urlPanel()});
+ const pp=$('#pgP'),pn=$('#pgN');if(pp)pp.onclick=()=>{OFF=Math.max(0,OFF-LIMIT);CUR=null;urlPanel()};if(pn)pn.onclick=()=>{OFF+=LIMIT;CUR=null;urlPanel()};
+ const fillH=async d=>{const box=d.querySelector('.hist');if(d.open&&!box.childElementCount){box.innerHTML='<span class=m>loading…</span>';const list=await api('/api/nav',{node:d.dataset.h});box.innerHTML=histHtml(list,filt())}};
  $('#detail').querySelectorAll('details.hd').forEach(d=>d.addEventListener('toggle',()=>fillH(d)));
  const hostSet=o=>$('#detail').querySelectorAll('details.hgrp').forEach(d=>d.open=o);
  if($('#hostO')){$('#hostO').onclick=()=>hostSet(true);$('#hostC').onclick=()=>hostSet(false)}
- const histSet=o=>$('#detail').querySelectorAll('details.hd').forEach(d=>{const p=d.closest('details.hgrp');if(!p||p.open){d.open=o;fillH(d)}});
+ const histSet=o=>$('#detail').querySelectorAll('details.hd').forEach(d=>{const p=d.closest('details.hgrp');if(!p||p.open)d.open=o});
  $('#histO').onclick=()=>histSet(true);$('#histC').onclick=()=>histSet(false);
- $('#detail').querySelectorAll('.tgt').forEach(b=>b.onclick=()=>target(T.nodes[+b.dataset.g]));
  const sb=$('#scopeB');if(sb)sb.onclick=()=>{SCOPE=node;FI=0;$('#q').focus();$('#q').select();spaceView()};
- const mb=$('#moreB');if(mb)mb.onclick=()=>{LIMIT+=300;const y=$('#detail').scrollTop;urlPanel();$('#detail').scrollTop=y};
- const c=$('#detail').querySelector('.url.cur');if(c)c.scrollIntoView({block:'center'});else $('#detail').scrollTop=0}
-function step(d){if(!HITS.length)return;$('#mode').value='find';FI=(FI+d+HITS.length)%HITS.length;spaceView()}
+ $('#detail').querySelectorAll('.tgt').forEach(b=>b.onclick=()=>target(b.dataset.u,b.dataset.p));
+ const c=$('#detail').querySelector('.url.cur');if(c){const d=c.querySelector('details.hd');if(d)d.open=true;c.scrollIntoView({block:'center'})}else $('#detail').scrollTop=0}
+let FOCUS_ID=0;function toast(t){let el=$('#toast');if(!el){el=document.createElement('div');el.id='toast';document.body.appendChild(el)}el.textContent=t;el.style.opacity=1;clearTimeout(el._t);el._t=setTimeout(()=>el.style.opacity=0,3500)}
+// 🎯: focus the open tab through the "ownurls focus" extension, else open it in the url's profile.
+async function target(url,prof){const ext=document.documentElement.dataset.ownurlsExtension;
+ if(ext){const id=++FOCUS_ID;
+  const r=await new Promise(res=>{const h=e=>{if(e.data&&e.data.type==='ownurls-focus-result'&&e.data.id===id){removeEventListener('message',h);res(e.data)}};addEventListener('message',h);postMessage({type:'ownurls-focus',url,id},'*');setTimeout(()=>{removeEventListener('message',h);res({found:false})},2000)});
+  if(r.found)return toast('Focused the open tab in Chrome')}
+ const r=await fetch('/api/open?'+new URLSearchParams({profile:prof,url}),{method:'POST',headers:{'X-Ownurls':'1'}}).then(r=>r.json()).catch(e=>({error:String(e)}));
+ toast(r.error?('Could not open: '+r.error):(ext?'Not open in this profile; opened':'Opened')+` in Chrome profile ${prof||'(default)'}`+(ext?'':' · install the ownurls focus extension to focus open tabs'))}
+function step(d){if(!HIT||!HIT.order.length)return;$('#mode').value='find';FI=(FI+d+HIT.order.length)%HIT.order.length;spaceView()}
 $('#prevM').onclick=()=>step(-1);$('#nextM').onclick=()=>step(1);
 $('#mode').onchange=()=>{FI=0;spaceView()};
 $('#q').onkeydown=e=>{if(e.key==='Enter'&&S.view==='space'){e.preventDefault();step(e.shiftKey?-1:1)}};
