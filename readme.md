@@ -46,6 +46,17 @@ rbang ownurls.rs space gc E:/home/me/ownurls-space                             #
 
 Paths work in both styles on Windows (`E:/x`, `E:\x`, Git Bash `/e/x`).
 
+**`ownurls` with no command serves the default space** on http://127.0.0.1:8765/. The default is
+`OWNURLS_SPACE`, else the current directory if it is a space, else the last space used with an
+explicit path (`serve --space`, `import --space`, `import-session-buddy`, `space create`; remembered in
+`%APPDATA%/ownurls/config.json`, or `~/.config/ownurls/` elsewhere). Started again while it runs, it
+opens the browser on the running one instead of failing.
+
+On Windows, `serve` shows a tray icon (a green target) with a "running" balloon: double-click opens
+the UI, right-click shows Open, the space and Quit (`--no-tray` turns it off). Started by
+double-click, it releases its console window, so only the tray remains; errors then appear in a
+message box.
+
 ### Layout, backup and resync
 
 ```text

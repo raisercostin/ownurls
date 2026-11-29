@@ -14,6 +14,9 @@ use clap::{Parser, Subcommand};
 
 /// Lossless import of Chrome profiles, windows, tab groups, tabs (with back/forward history),
 /// recently closed entries, saved tab groups, bookmarks and history.
+///
+/// Without a command: serve the default space (OWNURLS_SPACE, the current directory if it is a space,
+/// or the last space used) on http://127.0.0.1:8765/, with a tray icon on Windows.
 #[derive(Parser)]
 #[command(name = "ownurls", version = VERSION, about)]
 struct Cli {
@@ -21,7 +24,7 @@ struct Cli {
     #[arg(long, global = true)]
     chrome_dir: Option<PathBuf>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -51,10 +54,14 @@ enum Command {
     },
     /// Serve the space's search and timeline UI on http://127.0.0.1:<port>/.
     Serve {
+        /// Default: OWNURLS_SPACE, the current directory if it is a space, or the last space used.
         #[arg(long)]
-        space: PathBuf,
+        space: Option<PathBuf>,
         #[arg(long, default_value_t = 8765)]
         port: u16,
+        /// Don't show the Windows tray icon.
+        #[arg(long)]
+        no_tray: bool,
     },
     /// Write the "ownurls focus" Chrome extension (load unpacked once per profile) so 🎯 can focus open tabs.
     ChromeExtension { dir: PathBuf },
@@ -96,15 +103,21 @@ fn user_data(cli: &Cli) -> Result<PathBuf> {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    match &cli.command {
+    let Some(command) = &cli.command else {
+        let space = default_space::resolve(None)?;
+        return server::serve(&space, &server::ServeOptions { port: 8765, tray: true, open_if_running: true });
+    };
+    match command {
         Command::ImportSessionBuddy { space, files } => {
             let sp = space::Space::open(space)?;
+            default_space::remember(space);
             sp.add_session_buddies(files, |_, id, added, stats| println!("{} {id} {stats}", if added { "added  " } else { "skipped (identical copy already in space)" }))?;
             println!("{:?}", sp.stats()?);
         }
         Command::Space { action } => match action {
             SpaceCommand::Create { dir, name } => {
                 space::Space::create(dir, name.as_deref())?;
+                default_space::remember(dir);
                 println!("created space {}", dir.display());
             }
             SpaceCommand::Stats { dir } => println!("{:?}", space::Space::open(dir)?.stats()?),
@@ -140,13 +153,17 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         },
-        Command::Serve { space, port } => server::serve(space, *port)?,
+        Command::Serve { space, port, no_tray } => {
+            let space = default_space::resolve(space.as_deref())?;
+            server::serve(&space, &server::ServeOptions { port: *port, tray: !no_tray, open_if_running: false })?
+        }
         Command::ChromeExtension { dir } => {
             extension::write(dir)?;
             println!("wrote {}; load it in chrome://extensions (Developer mode -> Load unpacked) in each profile", dir.display());
         }
         Command::Import { out, profiles, space } => {
             let sp = space.as_ref().map(|s| space::Space::open(s)).transpose()?;
+            space.as_deref().map(default_space::remember);
             let opts = importer::ImportOptions {
                 user_data: user_data(&cli)?,
                 out_root: sp.as_ref().map(|s| s.chrome_root()).unwrap_or(out.clone()),
@@ -259,9 +276,76 @@ mod msys_tests {
 }
 
 fn main() {
-    if let Err(e) = run(Cli::parse_from(std::env::args().map(msys_path))) {
+    let cli = Cli::parse_from(std::env::args().map(msys_path));
+    // Double-clicked in Explorer: Windows opened a console just for us. Release it; the tray is the UI.
+    #[cfg(windows)]
+    let no_console = cli.command.is_none() && tray::release_own_console();
+    if let Err(e) = run(cli) {
+        #[cfg(windows)]
+        if no_console {
+            tray::message_box(&format!("{e:#}"));
+        }
         eprintln!("ownurls: {e:#}");
         std::process::exit(1);
+    }
+}
+
+/// Which space to use when none is named: OWNURLS_SPACE, the current directory if it is a space,
+/// or the last space used explicitly (remembered in <config>/ownurls/config.json).
+mod default_space {
+    use anyhow::{bail, Result};
+    use std::path::{Path, PathBuf};
+
+    fn config_file() -> Option<PathBuf> {
+        let dir = if cfg!(windows) {
+            std::env::var_os("APPDATA").map(PathBuf::from)
+        } else {
+            std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        }?;
+        Some(dir.join("ownurls").join("config.json"))
+    }
+
+    fn is_space(p: &Path) -> bool {
+        p.join("data").join("space.json").is_file() || p.join("space.json").is_file()
+    }
+
+    pub fn remembered() -> Option<PathBuf> {
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(config_file()?).ok()?).ok()?;
+        v["space"].as_str().map(PathBuf::from)
+    }
+
+    pub fn resolve(explicit: Option<&Path>) -> Result<PathBuf> {
+        if let Some(p) = explicit {
+            remember(p);
+            return Ok(p.to_path_buf());
+        }
+        if let Some(p) = std::env::var_os("OWNURLS_SPACE").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(super::msys_path(p.to_string_lossy().into_owned())));
+        }
+        let cwd = std::env::current_dir()?;
+        if is_space(&cwd) {
+            return Ok(cwd);
+        }
+        match remembered() {
+            Some(p) if is_space(&p) => Ok(p),
+            last => bail!(
+                "no space given{}; pass --space <dir>, set OWNURLS_SPACE, or run in a space folder (create one with `ownurls space create <dir>`)",
+                last.map(|p| format!(" (the last one used, {}, is not a space any more)", p.display())).unwrap_or_default()
+            ),
+        }
+    }
+
+    /// Best effort: the config only saves typing, so a failure to write it is not an error.
+    pub fn remember(space: &Path) {
+        let (Some(file), Ok(abs)) = (config_file(), std::path::absolute(space)) else { return };
+        let mut v: serde_json::Value = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| serde_json::json!({}));
+        let abs = abs.to_string_lossy().replace('\\', "/");
+        if v["space"].as_str() == Some(abs.as_str()) {
+            return;
+        }
+        v["space"] = abs.into();
+        let _ = file.parent().map(std::fs::create_dir_all);
+        let _ = serde_json::to_vec_pretty(&v).map(|b| std::fs::write(&file, b));
     }
 }
 
@@ -5255,7 +5339,7 @@ pub mod server {
 //! Minimal std HTTP server (localhost only) with a JSON API and one embedded page.
 
 use crate::space::{self, Space};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -5519,10 +5603,63 @@ fn cached_view(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::Arc
     Ok(v)
 }
 
-pub fn serve(space_root: &std::path::Path, port: u16) -> Result<()> {
+pub struct ServeOptions {
+    pub port: u16,
+    /// Show the tray icon (Windows only).
+    pub tray: bool,
+    /// When ownurls already serves this port, open it in the browser and return instead of failing.
+    pub open_if_running: bool,
+}
+
+/// Is an ownurls server answering on this port? Reads only the start of the page.
+fn ownurls_answers(port: u16) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), std::time::Duration::from_secs(2)) else { return false };
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    if s.write_all(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").is_err() {
+        return false;
+    }
+    let mut buf = vec![0u8; 8192];
+    let mut n = 0;
+    while n < buf.len() {
+        match s.read(&mut buf[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+    String::from_utf8_lossy(&buf[..n]).contains("<title>ownurls</title>")
+}
+
+pub fn open_in_browser(url: &str) {
+    #[cfg(windows)]
+    crate::tray::open_url(url);
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+pub fn serve(space_root: &std::path::Path, opts: &ServeOptions) -> Result<()> {
+    let port = opts.port;
     Space::open(space_root)?;
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
-    println!("ownurls: serving {} at http://127.0.0.1:{port}/", space_root.display());
+    let url = format!("http://127.0.0.1:{port}/");
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && ownurls_answers(port) => {
+            if opts.open_if_running {
+                println!("ownurls: already running at {url}; opened it in the browser");
+                open_in_browser(&url);
+                return Ok(());
+            }
+            anyhow::bail!("ownurls already runs at {url} (port {port} is taken); open it, or pass --port");
+        }
+        Err(e) => return Err(e).with_context(|| format!("listen on 127.0.0.1:{port}")),
+    };
+    println!("ownurls: serving {} at {url}", space_root.display());
+    #[cfg(windows)]
+    if opts.tray {
+        crate::tray::spawn(url.clone(), space_root.display().to_string().replace('\\', "/"));
+    }
     // Build (or load) the tree now, not on the first browser request.
     let root = space_root.to_path_buf();
     std::thread::spawn(move || {
@@ -5725,4 +5862,293 @@ mod tests {
         assert_eq!(q["url"], "https://a.b/?c=1");
     }
 }
+}
+
+/// Windows tray icon for `serve`: the acknowledgement that ownurls runs. Plain Win32 calls, no crate
+/// (rbang DEPS can't declare Windows-only dependencies, and the tray crates pull in an event loop).
+#[cfg(windows)]
+mod tray {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type Handle = *mut c_void;
+    type WndProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
+
+    #[repr(C)]
+    struct WndClassW {
+        style: u32,
+        wnd_proc: Option<WndProc>,
+        cls_extra: i32,
+        wnd_extra: i32,
+        instance: Handle,
+        icon: Handle,
+        cursor: Handle,
+        background: Handle,
+        menu_name: *const u16,
+        class_name: *const u16,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    struct Msg {
+        hwnd: Handle,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt: Point,
+    }
+    /// NOTIFYICONDATAW (Vista+ layout, natural alignment as in the 64-bit SDK).
+    #[repr(C)]
+    struct NotifyIconDataW {
+        size: u32,
+        hwnd: Handle,
+        id: u32,
+        flags: u32,
+        callback_message: u32,
+        icon: Handle,
+        tip: [u16; 128],
+        state: u32,
+        state_mask: u32,
+        info: [u16; 256],
+        version_or_timeout: u32,
+        info_title: [u16; 64],
+        info_flags: u32,
+        guid: [u32; 4],
+        balloon_icon: Handle,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassW(c: *const WndClassW) -> u16;
+        fn CreateWindowExW(ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Handle, menu: Handle, inst: Handle, param: *mut c_void) -> Handle;
+        fn DefWindowProcW(h: Handle, m: u32, w: usize, l: isize) -> isize;
+        fn GetMessageW(m: *mut Msg, h: Handle, min: u32, max: u32) -> i32;
+        fn TranslateMessage(m: *const Msg) -> i32;
+        fn DispatchMessageW(m: *const Msg) -> isize;
+        fn CreatePopupMenu() -> Handle;
+        fn AppendMenuW(m: Handle, flags: u32, id: usize, text: *const u16) -> i32;
+        fn SetMenuDefaultItem(m: Handle, item: u32, by_pos: u32) -> i32;
+        fn TrackPopupMenu(m: Handle, flags: u32, x: i32, y: i32, reserved: i32, h: Handle, rect: *const c_void) -> i32;
+        fn DestroyMenu(m: Handle) -> i32;
+        fn SetForegroundWindow(h: Handle) -> i32;
+        fn PostMessageW(h: Handle, m: u32, w: usize, l: isize) -> i32;
+        fn GetCursorPos(p: *mut Point) -> i32;
+        fn RegisterWindowMessageW(s: *const u16) -> u32;
+        fn CreateIcon(inst: Handle, w: i32, h: i32, planes: u8, bits: u8, and: *const u8, xor: *const u8) -> Handle;
+        fn MessageBoxW(h: Handle, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn Shell_NotifyIconW(msg: u32, data: *const NotifyIconDataW) -> i32;
+        fn ShellExecuteW(h: Handle, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> Handle;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> Handle;
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+
+    const NIM_ADD: u32 = 0;
+    const NIM_DELETE: u32 = 2;
+    const NIF_MESSAGE: u32 = 1;
+    const NIF_ICON: u32 = 2;
+    const NIF_TIP: u32 = 4;
+    const NIF_INFO: u32 = 0x10;
+    const NIIF_INFO: u32 = 1;
+    const WM_NULL: u32 = 0;
+    const WM_COMMAND: u32 = 0x111;
+    const WM_CONTEXTMENU: u32 = 0x7B;
+    const WM_LBUTTONDBLCLK: u32 = 0x203;
+    const WM_RBUTTONUP: u32 = 0x205;
+    const NIN_BALLOONUSERCLICK: u32 = 0x405;
+    const WM_TRAY: u32 = 0x8001; // WM_APP + 1
+    const MF_STRING: u32 = 0;
+    const MF_GRAYED: u32 = 1;
+    const MF_SEPARATOR: u32 = 0x800;
+    const TPM_RIGHTBUTTON: u32 = 2;
+    const ID_OPEN: usize = 1;
+    const ID_QUIT: usize = 2;
+
+    struct State {
+        url: String,
+        space: String,
+        icon: usize,
+        taskbar_created: u32,
+    }
+    static STATE: OnceLock<State> = OnceLock::new();
+    static HWND: AtomicUsize = AtomicUsize::new(0);
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn fill(dst: &mut [u16], s: &str) {
+        let n = dst.len() - 1;
+        for (d, c) in dst.iter_mut().take(n).zip(s.encode_utf16()) {
+            *d = c;
+        }
+    }
+
+    pub fn open_url(url: &str) {
+        unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(url).as_ptr(), null(), null(), 1) };
+    }
+
+    pub fn message_box(text: &str) {
+        unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("ownurls").as_ptr(), 0x10) };
+    }
+
+    /// Started by double-click, Windows gave us a console of our own: release it (the tray is the UI).
+    /// A console shared with a shell (count > 1) stays.
+    pub fn release_own_console() -> bool {
+        let mut ids = [0u32; 2];
+        unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 2) == 1 && FreeConsole() != 0 }
+    }
+
+    /// The icon: a target in the UI accent colour, 32x32, transparent outside the disc.
+    fn icon_pixels() -> (Vec<u8>, Vec<u8>) {
+        const N: usize = 32;
+        let mut and = vec![0u8; N * N / 8];
+        let mut xor = vec![0u8; N * N * 4];
+        for y in 0..N {
+            for x in 0..N {
+                let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
+                let r = (dx * dx + dy * dy).sqrt();
+                let i = y * N + x;
+                if r > 15.5 {
+                    and[i / 8] |= 0x80 >> (x % 8);
+                } else if (7.0..=10.5).contains(&r) || r <= 3.5 {
+                    xor[i * 4..i * 4 + 4].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+                } else {
+                    xor[i * 4..i * 4 + 4].copy_from_slice(&[0x5e, 0x6f, 0x2f, 0xff]); // BGRA of #2f6f5e
+                }
+            }
+        }
+        (and, xor)
+    }
+
+    fn notify(hwnd: Handle, op: u32, balloon: bool) {
+        let Some(st) = STATE.get() else { return };
+        let mut d: NotifyIconDataW = unsafe { std::mem::zeroed() };
+        d.size = size_of::<NotifyIconDataW>() as u32;
+        d.hwnd = hwnd;
+        d.id = 1;
+        d.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP | if balloon { NIF_INFO } else { 0 };
+        d.callback_message = WM_TRAY;
+        d.icon = st.icon as Handle;
+        fill(&mut d.tip, &format!("ownurls: {} at {}", st.space, st.url));
+        if balloon {
+            fill(&mut d.info_title, "ownurls is running");
+            fill(&mut d.info, &format!("{}\n{}", st.url, st.space));
+            d.info_flags = NIIF_INFO;
+        }
+        if unsafe { Shell_NotifyIconW(op, &d) } == 0 && op == NIM_ADD {
+            eprintln!("ownurls: Windows refused the tray icon (Shell_NotifyIconW failed)");
+        }
+    }
+
+    fn remove_icon() {
+        let h = HWND.swap(0, Ordering::SeqCst);
+        if h != 0 {
+            notify(h as Handle, NIM_DELETE, false);
+        }
+    }
+
+    unsafe fn menu(hwnd: Handle, st: &State) {
+        unsafe {
+            let m = CreatePopupMenu();
+            AppendMenuW(m, MF_STRING, ID_OPEN, wide(&format!("Open {}", st.url)).as_ptr());
+            AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&format!("Space: {}", st.space)).as_ptr());
+            AppendMenuW(m, MF_SEPARATOR, 0, null());
+            AppendMenuW(m, MF_STRING, ID_QUIT, wide("Quit ownurls").as_ptr());
+            SetMenuDefaultItem(m, ID_OPEN as u32, 0);
+            let mut p = Point::default();
+            GetCursorPos(&mut p);
+            SetForegroundWindow(hwnd); // otherwise the menu stays open when clicking elsewhere
+            TrackPopupMenu(m, TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, null());
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            DestroyMenu(m);
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -> isize {
+        let Some(st) = STATE.get() else { return unsafe { DefWindowProcW(hwnd, msg, w, l) } };
+        match msg {
+            WM_TRAY => match l as u32 & 0xffff {
+                WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => open_url(&st.url),
+                WM_RBUTTONUP | WM_CONTEXTMENU => unsafe { menu(hwnd, st) },
+                _ => {}
+            },
+            WM_COMMAND => match w & 0xffff {
+                ID_OPEN => open_url(&st.url),
+                ID_QUIT => {
+                    remove_icon();
+                    std::process::exit(0);
+                }
+                _ => {}
+            },
+            m if m == st.taskbar_created => notify(hwnd, NIM_ADD, false), // Explorer restarted
+            _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },
+        }
+        0
+    }
+
+    /// Ctrl+C or closing the console: take the icon away first, then let Windows end the process.
+    unsafe extern "system" fn on_console_close(_kind: u32) -> i32 {
+        remove_icon();
+        0
+    }
+
+    /// Show the icon and a "running" balloon; runs its own message loop on a background thread.
+    pub fn spawn(url: String, space: String) {
+        std::thread::spawn(move || unsafe {
+            let inst = GetModuleHandleW(null());
+            let class = wide("ownurls_tray");
+            let wc = WndClassW { style: 0, wnd_proc: Some(wnd_proc), cls_extra: 0, wnd_extra: 0, instance: inst, icon: null_mut(), cursor: null_mut(), background: null_mut(), menu_name: null(), class_name: class.as_ptr() };
+            RegisterClassW(&wc);
+            let (and, xor) = icon_pixels();
+            let icon = CreateIcon(inst, 32, 32, 1, 32, and.as_ptr(), xor.as_ptr());
+            let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+            let _ = STATE.set(State { url, space, icon: icon as usize, taskbar_created });
+            let hwnd = CreateWindowExW(0, class.as_ptr(), wide("ownurls").as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), inst, null_mut());
+            if hwnd.is_null() {
+                eprintln!("ownurls: no tray icon (CreateWindowExW failed)");
+                return;
+            }
+            HWND.store(hwnd as usize, Ordering::SeqCst);
+            SetConsoleCtrlHandler(Some(on_console_close), 1);
+            notify(hwnd, NIM_ADD, true);
+            let mut msg: Msg = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn notify_icon_data_has_the_sdk_size() {
+            let expected = if cfg!(target_pointer_width = "64") { 976 } else { 956 };
+            assert_eq!(size_of::<super::NotifyIconDataW>(), expected);
+        }
+
+        #[test]
+        fn icon_is_transparent_outside_the_disc_only() {
+            let (and, xor) = super::icon_pixels();
+            assert_eq!((and.len(), xor.len()), (128, 4096));
+            assert_eq!(and[0] & 0x80, 0x80, "corner is transparent");
+            let centre = (16 * 32 + 16) * 4;
+            assert_eq!(&xor[centre..centre + 4], &[0xff; 4], "centre dot is white");
+        }
+    }
 }
