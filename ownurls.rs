@@ -2813,11 +2813,15 @@ pub mod space {
 //! A space: a folder that accumulates imported data sources and a derived, rebuildable index.
 //!
 //! ```text
-//! <space>/space.json
-//! <space>/sources/chrome/<stamp>/                 one Chrome import (raw files + decoded JSON)
-//! <space>/sources/session-buddy/<sha12>-<name>/   one Session Buddy backup, copied verbatim
-//! <space>/index.sqlite                            derived from sources/; `space reindex` rebuilds it
+//! <space>/data/space.json                                (XDG "data": back this up)
+//! <space>/data/sources/chrome/<stamp>/                   one Chrome import (raw files + decoded JSON)
+//! <space>/data/sources/session-buddy/<sha12>-<name>/     one Session Buddy backup (verbatim, .zst)
+//! <space>/cache/index.sqlite                             (XDG "cache") derived; `space reindex` rebuilds it
+//! <space>/cache/tree.json                                derived view of the index
 //! ```
+//!
+//! `data/` only grows (imports append; only gc rewrites, by linking/compressing), so it can be copied
+//! with rsync or robocopy at any time except during gc. `cache/` is never backed up.
 //!
 //! Every source is kept byte-for-byte; the index is only a view. "Moments" are what was open at a
 //! point in time (Chrome session files, Session Buddy snapshots and collections) in one format.
@@ -3087,26 +3091,64 @@ fn read_sb(path: &Path) -> Result<SbFile> {
 
 impl Space {
     pub fn create(root: &Path, name: Option<&str>) -> Result<Space> {
-        if root.join("space.json").exists() {
+        let s = Space { root: root.to_path_buf() };
+        if s.data_dir().join("space.json").exists() || root.join("space.json").exists() {
             bail!("{} is already a space", root.display());
         }
-        fs::create_dir_all(root.join("sources"))?;
+        fs::create_dir_all(s.sources_dir())?;
         let name = name.map(str::to_string).unwrap_or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("space".into()));
-        fs::write(root.join("space.json"), serde_json::to_string_pretty(&json!({"name": name, "created": now(), "format": "ownurls.space.v1"}))?)?;
-        let s = Space { root: root.to_path_buf() };
+        fs::write(s.data_dir().join("space.json"), serde_json::to_string_pretty(&json!({"name": name, "created": now(), "format": "ownurls.space.v1"}))?)?;
         s.connect()?;
         Ok(s)
     }
 
     pub fn open(root: &Path) -> Result<Space> {
-        if !root.join("space.json").is_file() {
+        let s = Space { root: root.to_path_buf() };
+        if root.join("space.json").is_file() && !s.data_dir().join("space.json").exists() {
+            s.migrate_to_data_cache()?;
+        }
+        if !s.data_dir().join("space.json").is_file() {
             bail!("{} is not a space; create it with `ownurls space create {}`", root.display(), root.display());
         }
-        Ok(Space { root: root.to_path_buf() })
+        Ok(s)
+    }
+
+    /// Move a space from the first layout (everything at the root) to data/ + cache/. Renames only,
+    /// on the same volume, so hard links made by gc survive and nothing is copied.
+    fn migrate_to_data_cache(&self) -> Result<()> {
+        eprintln!("ownurls: moving {} to the data/ + cache/ layout", self.root.display());
+        fs::create_dir_all(self.data_dir())?;
+        fs::create_dir_all(self.cache_dir())?;
+        for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+            let from = self.root.join(name);
+            if from.exists() {
+                fs::rename(&from, self.cache_dir().join(name)).with_context(|| format!("move {} (is the server still running?)", from.display()))?;
+            }
+        }
+        if self.root.join("sources").is_dir() {
+            fs::rename(self.root.join("sources"), self.sources_dir())?;
+        }
+        // space.json last: until it moves, the old layout is still recognised and the move resumes.
+        fs::rename(self.root.join("space.json"), self.data_dir().join("space.json"))?;
+        Ok(())
+    }
+
+    /// Originals: back these up.
+    pub fn data_dir(&self) -> PathBuf {
+        self.root.join("data")
+    }
+
+    pub fn sources_dir(&self) -> PathBuf {
+        self.data_dir().join("sources")
+    }
+
+    /// Derived and rebuildable: never backed up.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.root.join("cache")
     }
 
     pub fn name(&self) -> String {
-        fs::read(self.root.join("space.json"))
+        fs::read(self.data_dir().join("space.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| v["name"].as_str().map(str::to_string))
@@ -3114,10 +3156,11 @@ impl Space {
     }
 
     pub fn index_path(&self) -> PathBuf {
-        self.root.join("index.sqlite")
+        self.cache_dir().join("index.sqlite")
     }
 
     pub fn connect(&self) -> Result<Connection> {
+        fs::create_dir_all(self.cache_dir())?;
         let c = Connection::open(self.index_path())?;
         c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         c.execute_batch(SCHEMA)?;
@@ -3125,11 +3168,11 @@ impl Space {
     }
 
     pub fn chrome_root(&self) -> PathBuf {
-        self.root.join("sources").join("chrome")
+        self.sources_dir().join("chrome")
     }
 
     fn sb_root(&self) -> PathBuf {
-        self.root.join("sources").join("session-buddy")
+        self.sources_dir().join("session-buddy")
     }
 
     /// Session Buddy sources still stored uncompressed: (source id, file, sha256, bytes).
@@ -3218,8 +3261,8 @@ impl Space {
     /// Drop the index and rebuild it from `sources/`.
     pub fn reindex(&self) -> Result<Stats> {
         let _ = fs::remove_file(self.index_path());
-        let _ = fs::remove_file(self.root.join("index.sqlite-wal"));
-        let _ = fs::remove_file(self.root.join("index.sqlite-shm"));
+        let _ = fs::remove_file(self.cache_dir().join("index.sqlite-wal"));
+        let _ = fs::remove_file(self.cache_dir().join("index.sqlite-shm"));
         let mut c = self.connect()?;
         let dirs = |root: PathBuf| -> Vec<PathBuf> {
             let mut v: Vec<PathBuf> = fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
@@ -4573,7 +4616,7 @@ pub fn favicon(space: &Space, profile: &str, url: &str) -> Result<Option<Vec<u8>
 
 /// `sources/<kind>/<name>/...` -> `<kind>/<name>` (the source id used in the index).
 fn source_of(space: &Space, p: &Path) -> String {
-    let rel = p.strip_prefix(space.root.join("sources")).unwrap_or(p);
+    let rel = p.strip_prefix(space.sources_dir()).unwrap_or(p);
     rel.components().take(2).map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
@@ -4588,7 +4631,7 @@ pub fn gc(space: &Space, mark: bool) -> Result<Value> {
         c.prepare("SELECT path, linked FROM file_dups")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? == 1)))?.collect::<rusqlite::Result<_>>()?;
     let mut rows: Vec<(String, String, String, String, u64, String, bool)> = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
-    let mut stack = vec![space.root.join("sources")];
+    let mut stack = vec![space.sources_dir()];
     while let Some(d) = stack.pop() {
         for e in fs::read_dir(&d)?.flatten() {
             let p = e.path();
@@ -4617,7 +4660,8 @@ pub fn gc(space: &Space, mark: bool) -> Result<Value> {
                     first_of.insert(sha, f);
                 }
                 Some(orig) => {
-                    let rel = |p: &Path| p.strip_prefix(&space.root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+                    // Relative to data/, so recorded paths read `sources/...`.
+                    let rel = |p: &Path| p.strip_prefix(space.data_dir()).unwrap_or(p).to_string_lossy().replace('\\', "/");
                     let path = rel(&f);
                     let mut done = was_linked.get(&path).copied().unwrap_or(false);
                     if !mark && !done {
@@ -4782,7 +4826,7 @@ mod tests {
         fs::write(&file, SB).unwrap();
         let (id, added, stats) = space.add_session_buddy(&file).unwrap();
         assert!(added);
-        let stored = space.root.join("sources").join(&id);
+        let stored = space.sources_dir().join(&id);
         assert!(stored.join("backup.json.zst").is_file() && !stored.join("backup.json").exists(), "stored compressed only");
         assert_eq!(stats["new_moments"], 3);
         assert!(!space.add_session_buddy(&file).unwrap().1, "identical file is not added twice");
@@ -4854,6 +4898,22 @@ mod tests {
     }
 
     #[test]
+    fn old_layout_moves_to_data_and_cache() {
+        let dir = crate::testdir::tempdir().unwrap();
+        let root = dir.path().join("sp");
+        fs::create_dir_all(root.join("sources/session-buddy/x")).unwrap();
+        fs::write(root.join("sources/session-buddy/x/f.json.zst"), "z").unwrap();
+        fs::write(root.join("space.json"), r#"{"name":"old"}"#).unwrap();
+        fs::write(root.join("index.sqlite"), "").unwrap();
+        let s = Space::open(&root).unwrap();
+        assert_eq!(s.name(), "old");
+        assert!(s.sources_dir().join("session-buddy/x/f.json.zst").is_file());
+        assert!(s.index_path().is_file() && !root.join("index.sqlite").exists() && !root.join("sources").exists());
+        assert!(Space::open(&root).is_ok(), "opening again is a no-op");
+        assert!(Space::create(&root, None).is_err());
+    }
+
+    #[test]
     fn unnamed_window_is_labelled_like_chrome() {
         let tab = |title: &str, active: bool| MTab { url: "https://shop.example/x".into(), title: title.into(), active, ..Default::default() };
         assert_eq!(unnamed_window_label(&[tab("a", false), tab("shop.example", true), tab("b", false)]).unwrap(), "shop.example and 2 other tabs");
@@ -4891,7 +4951,7 @@ mod tests {
     fn gc_links_only_identical_files() {
         let dir = crate::testdir::tempdir().unwrap();
         let space = Space::create(&dir.path().join("sp"), None).unwrap();
-        let src = space.root.join("sources/chrome");
+        let src = space.sources_dir().join("chrome");
         for (d, body) in [("a", "same bytes"), ("b", "same bytes"), ("c", "same bytez")] {
             fs::create_dir_all(src.join(d)).unwrap();
             fs::write(src.join(d).join("Bookmarks"), body).unwrap();
@@ -5366,7 +5426,7 @@ fn cached_tree(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::Arc
             return Ok(v.clone());
         }
     }
-    let dir = space.root.join("cache");
+    let dir = space.cache_dir();
     if std::fs::read_to_string(dir.join("tree.key")).ok().as_deref() == Some(key.as_str()) {
         if let Ok(body) = std::fs::read_to_string(dir.join("tree.json")) {
             let v = Arc::new(body);

@@ -41,8 +41,29 @@ rbang ownurls.rs space verify E:/home/me/ownurls-space E:/home/me/Downloads/*ses
 rbang ownurls.rs serve --space E:/home/me/ownurls-space                        # http://127.0.0.1:8765/
 rbang ownurls.rs space reindex E:/home/me/ownurls-space                        # rebuild index.sqlite from sources/
 rbang ownurls.rs space gc --mark E:/home/me/ownurls-space                      # record duplicates only
-rbang ownurls.rs space gc E:/home/me/ownurls-space                             # also hard-link identical files
+rbang ownurls.rs space gc E:/home/me/ownurls-space                             # also hard-link identical files, compress sources
 ```
+
+Paths work in both styles on Windows (`E:/x`, `E:\x`, Git Bash `/e/x`).
+
+### Layout, backup and resync
+
+```text
+<space>/data/      space.json + sources/   the originals: back this up
+<space>/cache/     index.sqlite, tree.json derived: never backed up, `space reindex` rebuilds it
+```
+
+`data/` only grows: imports add new folders, and only `space gc` rewrites files (hard links,
+compression). Copy it at any time except while gc runs. The server and imports can keep running.
+
+```bash
+rsync -a E:/home/me/ownurls-space/data/ /f/backup/ownurls-space/data/      # Git Bash
+robocopy ~\ownurls-space\data F:\backup\ownurls-space\data /E      # cmd
+rbang ownurls.rs space reindex F:/backup/ownurls-space                          # only when you use the copy
+```
+
+Without `--delete` (rsync) or `/MIR` (robocopy), the backup never loses a source, even when the space
+side is damaged. rsync copies hard-linked files as separate files unless you add `-H`.
 
 ```text
 <space>/space.json

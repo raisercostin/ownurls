@@ -1,7 +1,7 @@
 # Acts
 
 - [ ] `act01` Lossless Chrome browser-state import in Rust #status/open
-  - [ ] `act42` Back up and resync a space safely: XDG-style data/cache split inside the space #status/open
+  - [x] `act42` Back up and resync a space safely: XDG-style data/cache split inside the space #status/closed
   - [ ] `act41` Raw model as url rows; tree and views are pivots with lifecycle (opened, closed, deleted) #status/open
   - [ ] `act40` Measure whether Android Chrome syncs all its tabs #status/open
   - [ ] `act39` Export consolidated windows and tab groups as an ownurls bookmarks folder #status/open
@@ -249,6 +249,7 @@
 ### act42
 - 2026-11-29T11:58:40+02 #actor/actor01 created title="Back up and resync a space safely: XDG-style data/cache split inside the space"
 - 2026-11-29T11:58:40+02 #actor/actor01 moved parent="act01"
+- 2026-11-29T12:07:52+02 #actor/actor01 closed reason="data/ + cache/ split inside the space; old layout migrated automatically on open by renames only (E:/home/me/ownurls-space migrated: data 569 MB, cache 1.2 GB); readme has the rsync/robocopy recipe; 28 tests pass."
 
 ## Graph
 
