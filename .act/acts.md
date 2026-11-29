@@ -1,6 +1,7 @@
 # Acts
 
 - [ ] `act01` Lossless Chrome browser-state import in Rust #status/open
+  - [ ] `act36` Consolidate: clean windows, tab groups and tabs with history; remove duplicate tabs #status/open
   - [x] `act35` Icons, Journeys, tabs from History, merged searches, identical-data dedup #status/closed
   - [x] `act34` Lazy tree: load containers only, fetch urls per node and search on the server #status/closed
   - [x] `act33` gc per-source report and --mark showing duplicates as base and mirrors #status/closed
@@ -35,7 +36,6 @@
   - [x] `act04` Discover all profiles from Local State #status/closed
   - [x] `act03` Archive raw Chrome profile files verbatim with sha256 manifest #status/closed
   - [x] `act02` Scaffold Cargo project with CLI and version #status/closed
-- [ ] `act36` act01 #status/open
 
 ## Authors
 - actor01 Local/User #actor/actor01
@@ -216,6 +216,8 @@
 
 ### act36
 - 2026-11-29T11:00:15+02 #actor/actor01 created title="act01"
+- 2026-11-29T11:04:51+02 #actor/actor01 updated title="Consolidate: clean windows, tab groups and tabs with history; remove duplicate tabs"
+- 2026-11-29T11:04:51+02 #actor/actor01 moved parent="act01"
 
 ## Graph
 
@@ -251,6 +253,7 @@
 | `contains` | `act01` | `act33` |
 | `contains` | `act01` | `act34` |
 | `contains` | `act01` | `act35` |
+| `contains` | `act01` | `act36` |
 | `contains` | `act17` | `act18` |
 | `contains` | `act17` | `act19` |
 | `contains` | `act17` | `act20` |
@@ -293,6 +296,7 @@ flowchart LR
   act33["act33 gc per-source report and --mark showing duplicates as base and mirrors"]
   act34["act34 Lazy tree: load containers only, fetch urls per node and search on the server"]
   act35["act35 Icons, Journeys, tabs from History, merged searches, identical-data dedup"]
+  act36["act36 Consolidate: clean windows, tab groups and tabs with history; remove duplicate tabs"]
   act01 -->|contains| act02
   act01 -->|contains| act03
   act01 -->|contains| act04
@@ -323,6 +327,7 @@ flowchart LR
   act01 -->|contains| act33
   act01 -->|contains| act34
   act01 -->|contains| act35
+  act01 -->|contains| act36
   act17 -->|contains| act18
   act17 -->|contains| act19
   act17 -->|contains| act20
