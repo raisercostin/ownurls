@@ -40,6 +40,8 @@ rbang ownurls.rs import-session-buddy --space E:/home/me/ownurls-space E:/home/m
 rbang ownurls.rs space verify E:/home/me/ownurls-space E:/home/me/Downloads/*session-buddy*.json
 rbang ownurls.rs serve --space E:/home/me/ownurls-space                        # http://127.0.0.1:8765/
 rbang ownurls.rs space reindex E:/home/me/ownurls-space                        # rebuild index.sqlite from sources/
+rbang ownurls.rs space gc --mark E:/home/me/ownurls-space                      # record duplicates only
+rbang ownurls.rs space gc E:/home/me/ownurls-space                             # also hard-link identical files
 ```
 
 ```text
@@ -52,6 +54,8 @@ rbang ownurls.rs space reindex E:/home/me/ownurls-space                        #
 - **Moments:** what was open at a point in time, in one format (windows → groups → tabs → history). Sources are Chrome session files, Chrome's synced other devices, and Session Buddy snapshots and collections. They're deduplicated by ID across backups.
 - **Items:** searchable records: navigations, closed tabs, saved-group tabs, bookmarks, history URLs and collection links. Each URL also gets one `seen` record: first/last time and how many moments it appeared in.
 - **`space verify`** prints `SAFE TO DELETE` for an original file only when the space holds a byte-identical copy (SHA-256 recomputed at verify time) and every collection, snapshot, window and tab of the file matches the index. Otherwise it prints `KEEP` and exits with code 3.
+- **Base and mirrors:** identical data is stored once. The first source that brought a record, moment or file is its *base*; every other source holding the identical data is a *mirror*, recorded in `mirrors` and `file_dups`, so nothing is silently collapsed. A moment with the same ID but other content (for example, a synced device state rebuilt with more recovered history) is not a duplicate: it's kept as a variant `<id>@<source>`. Visits are unique per Chrome visit row (`visit_id`, time, URL), so redirect hops at the same microsecond all stay.
+- **`space gc`** prints, per source, base vs mirror counts for records, moments, visits and files. `--mark` changes nothing on disk; without it, identical files are hard-linked (content unchanged). The *Sources* view shows the same report, and selecting a source lists its mirrors ("mirror of X (N copies)") and its bases with duplicates elsewhere.
 - **Web UI:**
   - *Space*: profiles → devices (this computer, synced phones and PCs, Session Buddy) → windows → groups → tabs → history, plus bookmarks, saved groups and recently closed.
   - *Search*: full text with facets by kind.

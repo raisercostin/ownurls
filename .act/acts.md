@@ -3,7 +3,7 @@
 - [ ] `act01` Lossless Chrome browser-state import in Rust #status/open
   - [x] `act35` Icons, Journeys, tabs from History, merged searches, identical-data dedup #status/closed
   - [x] `act34` Lazy tree: load containers only, fetch urls per node and search on the server #status/closed
-  - [ ] `act33` gc per-source report and --mark showing duplicates as base and mirrors #status/open
+  - [x] `act33` gc per-source report and --mark showing duplicates as base and mirrors #status/closed
   - [ ] `act32` Host ownurls on CapRover via ownurls host caprover #status/open
   - [x] `act31` Take all data by default and decode searches, downloads, shortcuts, top sites #status/closed
   - [x] `act30` Decode Top Sites and omnibox Shortcuts #status/closed
@@ -200,6 +200,7 @@
 ### act33
 - 2026-11-29T00:01:51+02 #actor/actor01 created title="gc per-source report and --mark showing duplicates as base and mirrors"
 - 2026-11-29T00:01:51+02 #actor/actor01 moved parent="act01"
+- 2026-11-29T08:34:37+02 #actor/actor01 closed reason="space gc prints base/mirror per source (records, moments, visits, files); --mark records file_dups only; mirrors table filled at index time; Sources view + /api/source show 'mirror of X (N copies)' and 'N duplicates elsewhere'. Found and fixed two collapses: same-id moments with other content now kept as variants (7), and visits keyed by visit_id so 104 redirect rows are no longer merged. 24 tests pass; 8 SB originals still SAFE TO DELETE."
 
 ### act34
 - 2026-11-29T00:01:51+02 #actor/actor01 created title="Lazy tree: load containers only, fetch urls per node and search on the server"

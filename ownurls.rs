@@ -77,7 +77,16 @@ enum SpaceCommand {
     /// Rebuild index.sqlite from sources/ (the index is derived; sources are the truth).
     Reindex { dir: PathBuf },
     /// Share storage between byte-identical source files (hard links); content is not changed.
-    Gc { dir: PathBuf },
+    /// Prints per source what it holds itself (base) and what was identical elsewhere (mirror).
+    Gc {
+        dir: PathBuf,
+        /// Only record duplicates (shown in the app as base / mirror); change nothing on disk.
+        #[arg(long)]
+        mark: bool,
+        /// Print the full report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Check whether original Session Buddy files are fully held by the space (safe to delete).
     Verify { dir: PathBuf, files: Vec<PathBuf> },
 }
@@ -103,7 +112,14 @@ fn run(cli: Cli) -> Result<()> {
             }
             SpaceCommand::Stats { dir } => println!("{:?}", space::Space::open(dir)?.stats()?),
             SpaceCommand::Reindex { dir } => println!("{:?}", space::Space::open(dir)?.reindex()?),
-            SpaceCommand::Gc { dir } => println!("{}", space::gc(&space::Space::open(dir)?)?),
+            SpaceCommand::Gc { dir, mark, json } => {
+                let r = space::gc(&space::Space::open(dir)?, *mark)?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&r)?);
+                } else {
+                    print!("{}", space::gc_text(&r));
+                }
+            }
             SpaceCommand::Verify { dir, files } => {
                 let sp = space::Space::open(dir)?;
                 let mut all_safe = true;
@@ -2774,12 +2790,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS items_identical ON items(kind, url, title, coa
 CREATE INDEX IF NOT EXISTS items_kind_time ON items(kind, time);
 CREATE TABLE IF NOT EXISTS visits(profile TEXT, time INTEGER, url TEXT, title TEXT, transition INTEGER, device TEXT, source_id TEXT,
   visit_id INTEGER, tab_id INTEGER, window_id INTEGER, foreground_ms INTEGER, response_code INTEGER, language TEXT, search_terms TEXT, alt_title TEXT, related_searches TEXT,
-  UNIQUE(profile, time, url));
+  UNIQUE(profile, visit_id, time, url));
 CREATE TABLE IF NOT EXISTS journeys(profile TEXT, cluster_id INTEGER, keywords TEXT, UNIQUE(profile, cluster_id));
 CREATE TABLE IF NOT EXISTS journey_visits(profile TEXT, cluster_id INTEGER, visit_id INTEGER, time INTEGER, url TEXT, display TEXT, engagement REAL, UNIQUE(profile, cluster_id, visit_id));
 CREATE INDEX IF NOT EXISTS visits_time ON visits(profile, time);
 CREATE INDEX IF NOT EXISTS visits_visit_id ON visits(profile, visit_id);
 CREATE INDEX IF NOT EXISTS visits_tab ON visits(profile, window_id, tab_id, time);
+-- Identical records are stored once (the base, items/moments.source_id); every other source that
+-- held the same record is a mirror, recorded here so nothing is silently collapsed.
+CREATE TABLE IF NOT EXISTS mirrors(tbl TEXT, row_id INTEGER, source_id TEXT, PRIMARY KEY(tbl, row_id, source_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mirrors_source ON mirrors(source_id, tbl);
+-- Byte-identical files under sources/: marked by `space gc --mark`, hard-linked by `space gc`.
+CREATE TABLE IF NOT EXISTS file_dups(path TEXT PRIMARY KEY, source_id TEXT, base_path TEXT, base_source TEXT, size INTEGER, sha256 TEXT, linked INTEGER, marked_at TEXT);
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(url, title, context, content='items', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
 "#;
 
@@ -2832,7 +2854,7 @@ pub struct Space {
 }
 
 fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 fn ms_to_iso(ms: i64) -> Option<String> {
@@ -2860,16 +2882,48 @@ fn insert_item(c: &Connection, source: &str, source_kind: &str, r: ItemRow) -> R
     if r.url.is_empty() {
         return Ok(());
     }
-    c.prepare_cached("INSERT OR IGNORE INTO items(source_id, source_kind, kind, url, title, time, first_seen, last_seen, seen, context, moment_id, data) VALUES(?1,?2,?3,?4,?5,?6,?6,?6,1,?7,?8,?9)")?
+    let n = c
+        .prepare_cached("INSERT OR IGNORE INTO items(source_id, source_kind, kind, url, title, time, first_seen, last_seen, seen, context, moment_id, data) VALUES(?1,?2,?3,?4,?5,?6,?6,?6,1,?7,?8,?9)")?
         .execute(params![source, source_kind, r.kind, r.url, r.title, r.time, r.context, r.moment, r.data])?;
+    if n == 0 {
+        let base: Option<(i64, String)> = c
+            .prepare_cached("SELECT id, source_id FROM items WHERE kind=?1 AND url=?2 AND title=?3 AND coalesce(time,'')=coalesce(?4,'') AND context=?5")?
+            .query_row(params![r.kind, r.url, r.title, r.time, r.context], |x| Ok((x.get(0)?, x.get(1)?)))
+            .optional()?;
+        if let Some((id, base_source)) = base {
+            add_mirror(c, "items", id, &base_source, source)?;
+        }
+    }
+    Ok(())
+}
+
+fn add_mirror(c: &Connection, tbl: &str, row_id: i64, base_source: &str, source: &str) -> Result<()> {
+    if base_source != source {
+        c.prepare_cached("INSERT OR IGNORE INTO mirrors(tbl, row_id, source_id) VALUES(?1,?2,?3)")?.execute(params![tbl, row_id, source])?;
+    }
     Ok(())
 }
 
 fn insert_moment(c: &Connection, ext_id: &str, source: &str, source_kind: &str, time: Option<&str>, ty: &str, title: &str, windows: &[MWindow]) -> Result<Option<i64>> {
     let tabs: usize = windows.iter().map(|w| w.tabs.len()).sum();
+    let data = serde_json::to_string(windows)?;
     let n = c
         .prepare_cached("INSERT OR IGNORE INTO moments(ext_id, source_id, source_kind, time, type, title, windows, tabs, data) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")?
-        .execute(params![ext_id, source, source_kind, time, ty, title, windows.len() as i64, tabs as i64, serde_json::to_string(windows)?])?;
+        .execute(params![ext_id, source, source_kind, time, ty, title, windows.len() as i64, tabs as i64, data])?;
+    if n == 0 {
+        let base: Option<(i64, String, String)> =
+            c.prepare_cached("SELECT id, source_id, data FROM moments WHERE ext_id=?1")?.query_row([ext_id], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))).optional()?;
+        if let Some((id, base_source, stored)) = base {
+            if stored == data {
+                add_mirror(c, "moments", id, &base_source, source)?;
+            } else if base_source != source {
+                // Same id but other content (e.g. a synced device state rebuilt with more recovered
+                // history) is not a duplicate: keep it as a variant moment and note it against the base.
+                add_mirror(c, "moments_differs", id, &base_source, source)?;
+                return insert_moment(c, &format!("{ext_id}@{source}"), source, source_kind, time, ty, title, windows);
+            }
+        }
+    }
     Ok((n == 1).then(|| c.last_insert_rowid()))
 }
 
@@ -3070,7 +3124,10 @@ impl Space {
             eprintln!("ownurls: indexing {}", d.display());
             index_chrome(&mut c, &format!("chrome/{}", d.file_name().unwrap().to_string_lossy()), &d)?;
         }
-        for d in dirs(self.sb_root()) {
+        // In import order, so the first source to bring a record stays its base after a reindex.
+        let mut sb = dirs(self.sb_root());
+        sb.sort_by_cached_key(|d| (read_json(&d.join("source.json")).and_then(|m| m["imported_at"].as_str().map(str::to_string)).unwrap_or_default(), d.clone()));
+        for d in sb {
             if d.join("source.json").is_file() {
                 eprintln!("ownurls: indexing {}", d.display());
                 index_sb(&mut c, &format!("session-buddy/{}", d.file_name().unwrap().to_string_lossy()), &d)?;
@@ -3104,15 +3161,18 @@ impl Space {
         let c = self.connect()?;
         let mut missing: Vec<String> = Vec::new();
         let mut check = |ext: String, windows: Vec<MWindow>| -> Result<()> {
-            let row: Option<String> = c.query_row("SELECT data FROM moments WHERE ext_id=?1", [&ext], |r| r.get(0)).optional()?;
-            match row {
-                None => missing.push(format!("{ext}: not in index")),
-                Some(data) => {
-                    let stored: Vec<MWindow> = serde_json::from_str(&data)?;
-                    let key = |ws: &[MWindow]| ws.iter().flat_map(|w| w.tabs.iter().map(|t| (t.url.clone(), t.title.clone(), t.group.clone(), t.pinned, t.active))).collect::<Vec<_>>();
-                    if stored.len() != windows.len() || key(&stored) != key(&windows) {
-                        missing.push(format!("{ext}: windows/tabs differ from index"));
-                    }
+            // The moment itself or a variant kept because another source had other content under the same id.
+            let rows: Vec<String> = c
+                .prepare_cached("SELECT data FROM moments WHERE ext_id=?1 OR substr(ext_id, 1, length(?1) + 1) = ?1 || '@'")?
+                .query_map([&ext], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if rows.is_empty() {
+                missing.push(format!("{ext}: not in index"));
+            } else {
+                let key = |ws: &[MWindow]| ws.iter().flat_map(|w| w.tabs.iter().map(|t| (t.url.clone(), t.title.clone(), t.group.clone(), t.pinned, t.active))).collect::<Vec<_>>();
+                let found = rows.iter().filter_map(|d| serde_json::from_str::<Vec<MWindow>>(d).ok()).any(|stored| stored.len() == windows.len() && key(&stored) == key(&windows));
+                if !found {
+                    missing.push(format!("{ext}: windows/tabs differ from index"));
                 }
             }
             Ok(())
@@ -3505,6 +3565,7 @@ pub fn profile_extras(pdir: &Path) -> Vec<Extra> {
 fn index_chrome(c: &mut Connection, id: &str, snap: &Path) -> Result<Value> {
     let tx = c.transaction()?;
     let (mut moments, mut navs, mut other) = (0, 0, 0);
+    let (mut visits_new, mut visits_held) = (0, 0);
     for pdir in fs::read_dir(snap.join("profiles")).into_iter().flatten().flatten() {
         let pdir = pdir.path();
         let profile_dir = pdir.file_name().unwrap().to_string_lossy().into_owned();
@@ -3545,8 +3606,8 @@ fn index_chrome(c: &mut Connection, id: &str, snap: &Path) -> Result<Value> {
             let mut ins = tx.prepare_cached(
                 "INSERT INTO visits(profile, time, url, title, transition, device, source_id, visit_id, tab_id, window_id, foreground_ms, response_code, language, search_terms, alt_title, related_searches)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
-                 ON CONFLICT(profile, time, url) DO UPDATE SET
-                   visit_id = coalesce(visit_id, excluded.visit_id), tab_id = coalesce(tab_id, excluded.tab_id), window_id = coalesce(window_id, excluded.window_id),
+                 ON CONFLICT(profile, visit_id, time, url) DO UPDATE SET
+                   tab_id = coalesce(tab_id, excluded.tab_id), window_id = coalesce(window_id, excluded.window_id),
                    foreground_ms = coalesce(foreground_ms, excluded.foreground_ms), response_code = coalesce(response_code, excluded.response_code),
                    language = coalesce(language, excluded.language), search_terms = coalesce(search_terms, excluded.search_terms),
                    alt_title = coalesce(alt_title, excluded.alt_title), related_searches = coalesce(related_searches, excluded.related_searches)",
@@ -3559,11 +3620,18 @@ fn index_chrome(c: &mut Connection, id: &str, snap: &Path) -> Result<Value> {
                 let vid = v["id"].as_i64();
                 let (cn, cx) = (vid.and_then(|i| content.get(&i)), vid.and_then(|i| context.get(&i)));
                 let pos = |k: &str| cx.and_then(|x| x[k].as_i64()).filter(|n| *n > 0);
+                // An upsert that only updates leaves last_insert_rowid unchanged: the visit was already held.
+                let before = tx.last_insert_rowid();
                 ins.execute(params![
                     profile_dir, t, url, title, v["transition"].as_i64(), device, id, vid,
                     pos("tab_id"), pos("window_id"), pos("total_foreground_duration").map(|us| us / 1000), pos("response_code"),
                     nonempty(cn, "page_language"), nonempty(cn, "search_terms"), nonempty(cn, "alternative_title"), nonempty(cn, "related_searches")
                 ])?;
+                if tx.last_insert_rowid() == before {
+                    visits_held += 1;
+                } else {
+                    visits_new += 1;
+                }
                 other += 1;
             }
             // Journeys (Chrome's topic clusters of visits), kept across imports like visits.
@@ -3643,10 +3711,18 @@ fn index_chrome(c: &mut Connection, id: &str, snap: &Path) -> Result<Value> {
             other += 1;
         }
     }
-    let stats = json!({"new_moments": moments, "navigations": navs, "other_items": other});
+    let stats = json!({"new_moments": moments, "navigations": navs, "other_items": other, "visits_new": visits_new, "visits_already_held": visits_held});
     tx.execute(
         "INSERT OR REPLACE INTO sources(id, kind, label, imported_at, origin, sha256, stats) VALUES(?1,'chrome',?1,?2,?3,NULL,?4)",
-        params![id, now(), snap.to_string_lossy(), stats.to_string()],
+        params![
+            id,
+            read_json(&snap.join("manifest.json"))
+                .and_then(|m| m["created"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()))
+                .map(|t| t.with_timezone(&chrono::Utc).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                .unwrap_or_else(now),
+            snap.to_string_lossy(),
+            stats.to_string()
+        ],
     )?;
     tx.commit()?;
     Ok(stats)
@@ -3739,13 +3815,18 @@ pub fn search(c: &Connection, q: &str, kind: &str, source_kind: &str, sort: &str
 }
 
 pub fn url_detail(c: &Connection, url: &str) -> Result<Value> {
-    let mut st = c.prepare("SELECT source_id, source_kind, kind, title, time, first_seen, last_seen, seen, context, moment_id, data FROM items WHERE url = ?1 ORDER BY coalesce(time, last_seen) DESC LIMIT 500")?;
+    let mut st = c.prepare(
+        "SELECT source_id, source_kind, kind, title, time, first_seen, last_seen, seen, context, moment_id, data,
+                (SELECT group_concat(m.source_id, '\n') FROM mirrors m WHERE m.tbl='items' AND m.row_id=items.id)
+         FROM items WHERE url = ?1 ORDER BY coalesce(time, last_seen) DESC LIMIT 500",
+    )?;
     let rows: Vec<Value> = st
         .query_map([url], |r| {
             Ok(json!({"source": r.get::<_, String>(0)?, "source_kind": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?, "title": r.get::<_, Option<String>>(3)?,
                 "time": r.get::<_, Option<String>>(4)?, "first": r.get::<_, Option<String>>(5)?, "last": r.get::<_, Option<String>>(6)?, "seen": r.get::<_, Option<i64>>(7)?,
                 "context": r.get::<_, Option<String>>(8)?, "moment": r.get::<_, Option<i64>>(9)?,
-                "data": r.get::<_, Option<String>>(10)?.and_then(|d| serde_json::from_str::<Value>(&d).ok())}))
+                "data": r.get::<_, Option<String>>(10)?.and_then(|d| serde_json::from_str::<Value>(&d).ok()),
+                "mirrors": r.get::<_, Option<String>>(11)?.map(|m| m.split('\n').map(str::to_string).collect::<Vec<_>>()).unwrap_or_default()}))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let like = format!("%{}%", url.replace('%', ""));
@@ -4294,9 +4375,21 @@ pub fn favicon(space: &Space, profile: &str, url: &str) -> Result<Option<Vec<u8>
     Ok(None)
 }
 
+/// `sources/<kind>/<name>/...` -> `<kind>/<name>` (the source id used in the index).
+fn source_of(space: &Space, p: &Path) -> String {
+    let rel = p.strip_prefix(space.root.join("sources")).unwrap_or(p);
+    rel.components().take(2).map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
 /// git-gc style storage dedup: byte-identical files under sources/ (same size and sha256) are
-/// replaced by hard links to one copy. Content is unchanged; nothing that differs is touched.
-pub fn gc(space: &Space) -> Result<Value> {
+/// replaced by hard links to one copy (the base: first path in sorted order). Content is unchanged;
+/// nothing that differs is touched. With `mark`, nothing on disk changes: the duplicate groups are
+/// only recorded (file_dups) so the app shows bases and mirrors. Returns the per-source report.
+pub fn gc(space: &Space, mark: bool) -> Result<Value> {
+    let c = space.connect()?;
+    let was_linked: HashMap<String, bool> =
+        c.prepare("SELECT path, linked FROM file_dups")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? == 1)))?.collect::<rusqlite::Result<_>>()?;
+    let mut rows: Vec<(String, String, String, String, u64, String, bool)> = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
     let mut stack = vec![space.root.join("sources")];
     while let Some(d) = stack.pop() {
@@ -4327,17 +4420,121 @@ pub fn gc(space: &Space) -> Result<Value> {
                     first_of.insert(sha, f);
                 }
                 Some(orig) => {
-                    let tmp = f.with_extension("gc-link");
-                    let _ = fs::remove_file(&tmp);
-                    fs::hard_link(orig, &tmp)?;
-                    fs::rename(&tmp, &f)?;
-                    linked += 1;
-                    bytes += len;
+                    let rel = |p: &Path| p.strip_prefix(&space.root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+                    let path = rel(&f);
+                    let mut done = was_linked.get(&path).copied().unwrap_or(false);
+                    if !mark && !done {
+                        let tmp = f.with_extension("gc-link");
+                        let _ = fs::remove_file(&tmp);
+                        fs::hard_link(orig, &tmp)?;
+                        fs::rename(&tmp, &f)?;
+                        linked += 1;
+                        bytes += len;
+                        done = true;
+                    }
+                    rows.push((path, source_of(space, &f), rel(orig), source_of(space, orig), len, sha.clone(), done));
                 }
             }
         }
     }
-    Ok(json!({"identical_files_linked": linked, "bytes_shared": bytes}))
+    let tx = c.unchecked_transaction()?;
+    tx.execute("DELETE FROM file_dups", [])?;
+    {
+        let mut ins = tx.prepare("INSERT INTO file_dups(path, source_id, base_path, base_source, size, sha256, linked, marked_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
+        let at = now();
+        for (path, src, base, base_src, len, sha, done) in &rows {
+            ins.execute(params![path, src, base, base_src, *len as i64, sha, *done as i64, at])?;
+        }
+    }
+    tx.commit()?;
+    Ok(json!({"mode": if mark { "mark (nothing changed on disk)" } else { "link" }, "duplicate_files": rows.len(),
+        "linked_now": linked, "bytes_linked_now": bytes, "sources": duplicate_report(&c)?}))
+}
+
+/// Human-readable gc report: one block per source.
+pub fn gc_text(r: &Value) -> String {
+    let mb = |b: &Value| format!("{:.1} MB", b.as_f64().unwrap_or(0.0) / 1e6);
+    let mut s = format!(
+        "gc {}: {} duplicate files, linked now {} ({})\n",
+        r["mode"].as_str().unwrap_or(""),
+        r["duplicate_files"],
+        r["linked_now"],
+        mb(&r["bytes_linked_now"])
+    );
+    for x in r["sources"].as_array().into_iter().flatten() {
+        let (i, m, f) = (&x["items"], &x["moments"], &x["files"]);
+        s += &format!("\n{}\n", x["source"].as_str().unwrap_or(""));
+        s += &format!("  records  base {} ({} also elsewhere) · mirror {} (identical to another source, stored once)\n", i["base"], i["base_with_mirrors"], i["mirror"]);
+        s += &format!("  moments  base {} ({} also elsewhere) · mirror {}", m["base"], m["base_with_mirrors"], m["mirror"]);
+        if x["moments_same_id_other_content"].as_i64().unwrap_or(0) > 0 {
+            s += &format!(" · {} same id but other content (kept as variants, counted in base)", x["moments_same_id_other_content"]);
+        }
+        s += "\n";
+        if !x["visits"]["new"].is_null() {
+            s += &format!("  visits   new {} · already held {}\n", x["visits"]["new"], x["visits"]["already_held"]);
+        }
+        s += &format!("  files    mirror {} ({}, {} linked) · base for {}\n", f["mirror"], mb(&f["mirror_bytes"]), f["mirror_linked"], f["base_with_mirrors"]);
+    }
+    s
+}
+
+/// Per source: what it holds itself (base) and what was identical to another source (mirror).
+pub fn duplicate_report(c: &Connection) -> Result<Vec<Value>> {
+    let ids: Vec<(String, Option<String>)> =
+        c.prepare("SELECT id, stats FROM sources ORDER BY imported_at")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (id, stats) in ids {
+        let n = |sql: &str| -> Result<i64> { Ok(c.query_row(sql, [&id], |r| r.get(0))?) };
+        let stats: Value = stats.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+        let records = |tbl: &str| -> Result<Value> {
+            Ok(json!({
+                "base": n(&format!("SELECT count(*) FROM {tbl} WHERE source_id=?1"))?,
+                "base_with_mirrors": n(&format!("SELECT count(DISTINCT m.row_id) FROM mirrors m JOIN {tbl} t ON t.id=m.row_id AND m.tbl='{tbl}' WHERE t.source_id=?1"))?,
+                "mirror": n(&format!("SELECT count(*) FROM mirrors WHERE source_id=?1 AND tbl='{tbl}'"))?,
+            }))
+        };
+        out.push(json!({
+            "source": id,
+            "items": records("items")?,
+            "moments": records("moments")?,
+            "moments_same_id_other_content": n("SELECT count(*) FROM mirrors WHERE source_id=?1 AND tbl='moments_differs'")?,
+            "visits": {"new": stats["visits_new"], "already_held": stats["visits_already_held"]},
+            "files": {
+                "mirror": n("SELECT count(*) FROM file_dups WHERE source_id=?1")?,
+                "mirror_bytes": n("SELECT coalesce(sum(size),0) FROM file_dups WHERE source_id=?1")?,
+                "mirror_linked": n("SELECT count(*) FROM file_dups WHERE source_id=?1 AND linked=1")?,
+                "base_with_mirrors": n("SELECT count(DISTINCT base_path) FROM file_dups WHERE base_source=?1")?,
+            },
+        }));
+    }
+    Ok(out)
+}
+
+/// One source: its report and a page of its records that are mirrors (with their base and copy count)
+/// or bases with mirrors elsewhere.
+pub fn source_detail(c: &Connection, id: &str, limit: i64) -> Result<Value> {
+    let report = duplicate_report(c)?.into_iter().find(|r| r["source"] == id);
+    let q = |sql: &str| -> Result<Vec<Value>> {
+        let mut st = c.prepare(sql)?;
+        let rows = st
+            .query_map(params![id, limit], |r| {
+                Ok(json!({"kind": r.get::<_, String>(0)?, "url": r.get::<_, String>(1)?, "title": r.get::<_, Option<String>>(2)?, "time": r.get::<_, Option<String>>(3)?,
+                    "context": r.get::<_, Option<String>>(4)?, "base": r.get::<_, String>(5)?, "copies": r.get::<_, i64>(6)?}))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    };
+    let mirrors = q("SELECT i.kind, i.url, i.title, i.time, i.context, i.source_id, (SELECT count(*) FROM mirrors x WHERE x.tbl='items' AND x.row_id=i.id)
+                     FROM mirrors m JOIN items i ON i.id=m.row_id WHERE m.tbl='items' AND m.source_id=?1 ORDER BY i.time DESC LIMIT ?2")?;
+    let bases = q("SELECT i.kind, i.url, i.title, i.time, i.context, i.source_id, count(*) FROM items i JOIN mirrors m ON m.tbl='items' AND m.row_id=i.id
+                   WHERE i.source_id=?1 GROUP BY i.id ORDER BY i.time DESC LIMIT ?2")?;
+    let files: Vec<Value> = c
+        .prepare("SELECT path, base_path, base_source, size, linked FROM file_dups WHERE source_id=?1 OR base_source=?1 ORDER BY path LIMIT ?2")?
+        .query_map(params![id, limit], |r| {
+            Ok(json!({"path": r.get::<_, String>(0)?, "base_path": r.get::<_, String>(1)?, "base": r.get::<_, String>(2)?, "size": r.get::<_, i64>(3)?, "linked": r.get::<_, i64>(4)? == 1}))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(json!({"source": id, "report": report, "mirrors": mirrors, "bases": bases, "files": files}))
 }
 
 pub fn sources(c: &Connection) -> Result<Value> {
@@ -4398,6 +4595,45 @@ mod tests {
     }
 
     #[test]
+    fn identical_records_from_a_second_source_are_mirrors() {
+        let dir = crate::testdir::tempdir().unwrap();
+        let space = Space::create(&dir.path().join("sp"), None).unwrap();
+        let (a, b) = (dir.path().join("a.json"), dir.path().join("b.json"));
+        fs::write(&a, SB).unwrap();
+        // Same backup plus a newer snapshot, and snapshot 2 changed (same id, other content).
+        let newer = SB.replace(r#"{"id":2,"created":1757146999000,"type":"browser-closed","windows":[{"id":5,"tabs":[{"url":"https://b.example/x","title":"Bee","id":2}]}]}"#,
+            r#"{"id":2,"created":1757146999000,"type":"browser-closed","windows":[{"id":5,"tabs":[{"url":"https://b.example/x","title":"Bee 2","id":2}]}]},{"id":3,"created":1757147999000,"type":"snapshot-scheduled","windows":[]}"#);
+        assert_ne!(newer, SB);
+        fs::write(&b, newer).unwrap();
+        let (ida, ..) = space.add_session_buddy(&a).unwrap();
+        let (idb, ..) = space.add_session_buddy(&b).unwrap();
+        let c = space.connect().unwrap();
+        let rep = duplicate_report(&c).unwrap();
+        let ra = rep.iter().find(|r| r["source"] == ida.as_str()).unwrap();
+        let rb = rep.iter().find(|r| r["source"] == idb.as_str()).unwrap();
+        // The collection (with its link) is identical, so it is a mirror as a whole moment.
+        assert_eq!((ra["items"]["base"].as_i64(), rb["items"]["base"].as_i64()), (Some(1), Some(0)), "{rb}");
+        assert_eq!(rb["moments"]["mirror"], 2, "collection + snapshot 1: {rb}");
+        assert_eq!(ra["moments"]["base_with_mirrors"], 2);
+        assert_eq!(rb["moments_same_id_other_content"], 1, "snapshot 2 changed");
+        assert_eq!(rb["moments"]["base"], 2, "snapshot 3 is new, snapshot 2 is kept as a variant");
+        let variant: String = c.query_row("SELECT data FROM moments WHERE ext_id = ?1", [format!("sb-snapshot:2@{idb}")], |r| r.get(0)).unwrap();
+        assert!(variant.contains("Bee 2"));
+        // Reindex reproduces the same bases and mirrors.
+        drop(c);
+        space.reindex().unwrap();
+        let c = space.connect().unwrap();
+        assert_eq!(duplicate_report(&c).unwrap(), rep);
+        // An identical record from another source is a mirror of its base.
+        let (url, title, time, context) = c.query_row("SELECT url, title, time, context FROM items WHERE kind='collection_link'", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))).unwrap();
+        insert_item(&c, &idb, "session-buddy", ItemRow { kind: "collection_link", url: &url, title: &title, time: time.as_deref(), context: &context, moment: None, data: None }).unwrap();
+        let d = source_detail(&c, &idb, 10).unwrap();
+        assert_eq!(d["mirrors"][0]["base"], ida.as_str(), "{d}");
+        assert_eq!(d["mirrors"][0]["copies"], 1);
+        assert_eq!(url_detail(&c, &url).unwrap()["rows"][0]["mirrors"][0], idb.as_str());
+    }
+
+    #[test]
     fn history_chain_recovers_all_older_entries() {
         let dir = crate::testdir::tempdir().unwrap();
         let urls = (1..=5).map(|i| format!(r#"{{"id":{i},"url":"https://e/{i}","title":"T{i}"}}"#)).collect::<Vec<_>>().join("\n");
@@ -4430,8 +4666,14 @@ mod tests {
             fs::create_dir_all(src.join(d)).unwrap();
             fs::write(src.join(d).join("Bookmarks"), body).unwrap();
         }
-        let r = gc(&space).unwrap();
-        assert_eq!(r["identical_files_linked"], 1);
+        let m = gc(&space, true).unwrap();
+        assert_eq!((m["duplicate_files"].as_u64(), m["linked_now"].as_u64()), (Some(1), Some(0)), "mark changes nothing on disk");
+        let c = space.connect().unwrap();
+        let row: (String, String, i64) = c.query_row("SELECT path, base_source, linked FROM file_dups", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(row, ("sources/chrome/b/Bookmarks".to_string(), "chrome/a".to_string(), 0));
+        let r = gc(&space, false).unwrap();
+        assert_eq!(r["linked_now"], 1);
+        assert_eq!(gc(&space, false).unwrap()["linked_now"], 0, "already linked files are not linked again");
         assert_eq!(fs::read_to_string(src.join("b/Bookmarks")).unwrap(), "same bytes");
         assert_eq!(fs::read_to_string(src.join("c/Bookmarks")).unwrap(), "same bytez");
         assert!(!src.join("b/Bookmarks.gc-link").exists());
@@ -4838,7 +5080,8 @@ fn handle(space_root: &std::path::Path, mut stream: TcpStream) -> Result<()> {
             let body = cached_tree(&space, &c)?;
             return Ok(respond(&mut stream, "200 OK", "application/json", body.as_bytes())?);
         }
-        "/api/sources" => space::sources(&c).map(|s| json!({"name": space.name(), "sources": s, "stats": space.stats().ok()})),
+        "/api/sources" => space::sources(&c).map(|s| json!({"name": space.name(), "sources": s, "stats": space.stats().ok(), "dups": space::duplicate_report(&c).ok()})),
+        "/api/source" => space::source_detail(&c, &get("id"), num("limit", 300).min(2000)),
         _ => {
             return Ok(respond(&mut stream, "404 Not Found", "text/plain", b"not found")?);
         }
@@ -4979,7 +5222,7 @@ nav button.on{color:var(--fg);background:var(--chip)}input,select{font:inherit;p
 .chips{display:flex;gap:6px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--line)}.chip{background:var(--chip);border:0;border-radius:999px;padding:3px 10px;font:inherit;font-size:12px;color:var(--fg);cursor:pointer}.chip.on{background:var(--accent);color:var(--bg)}
 .row{padding:8px 16px;border-bottom:1px solid var(--line);cursor:pointer}.row:hover,.row.sel{background:var(--hover)}
 .t{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.u{color:var(--accent);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.m{color:var(--muted);font-size:12px}.k{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin-right:6px}
+.m{color:var(--muted);font-size:12px}.dup{color:#2f7d4a}.mir{color:#8a6d1f}.warn{color:#b3261e}.k{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin-right:6px}
 .win{border:1px solid var(--line);border-radius:8px;margin:10px 0;padding:8px 10px}.grp{border-left:3px solid var(--accent);padding-left:8px;margin:6px 0}
 .tab{padding:3px 0}.tab a{color:var(--fg);text-decoration:none}.tab a:hover{text-decoration:underline}.hist{margin:2px 0 4px 16px;font-size:12px;color:var(--muted)}.hist .cur{color:var(--fg);font-weight:500}
 .tn.scope{outline:1px dashed var(--accent)}#treeCtl{display:flex;gap:4px;align-items:center}
@@ -5019,7 +5262,7 @@ async function urlDetail(url){const d=await api('/api/url',{url});
  $('#detail').innerHTML=`<h2 style="font-size:15px;word-break:break-all"><a href="${esc(url)}" target=_blank rel=noopener>${esc(url)}</a></h2>
  <h3 style="font-size:13px">Open in ${d.moments.length} moments</h3>${d.moments.length?`<div class=m>${day(d.moments[0].time)} → ${day(d.moments.at(-1).time)}</div>`:''}
  <div>${d.moments.slice(-40).reverse().map(m=>`<div class=tab><a href="#" data-m=${m.id}>${day(m.time)} · ${esc(m.type)} · ${esc(m.title)}</a></div>`).join('')}</div>
- <h3 style="font-size:13px">Records</h3>${d.rows.map(x=>`<div class=tab><span class=k>${esc(x.kind)}</span>${esc(x.title)}<div class=m>${day(x.time||x.last)} · ${esc(x.context)} · ${esc(x.source)}</div>${Array.isArray(x.data)?hist(x.data):''}</div>`).join('')}`;
+ <h3 style="font-size:13px">Records</h3>${d.rows.map(x=>`<div class=tab><span class=k>${esc(x.kind)}</span>${esc(x.title)}<div class=m>${day(x.time||x.last)} · ${esc(x.context)} · ${esc(x.source)}${x.mirrors&&x.mirrors.length?` · <span class=dup title="${esc(x.mirrors.join('\n'))}">base · ${x.mirrors.length} duplicate${x.mirrors.length>1?'s':''} elsewhere</span>`:''}</div>${Array.isArray(x.data)?hist(x.data):''}</div>`).join('')}`;
  $('#detail').querySelectorAll('[data-m]').forEach(a=>a.onclick=e=>{e.preventDefault();momentDetail(+a.dataset.m)})}
 function hist(h){return h.length>1?`<div class=hist>${h.map(n=>`<div class="${n.current?'cur':''}">${day(n.time)} <a href="${esc(n.url)}" target=_blank rel=noopener>${esc(n.title||n.url)}</a></div>`).join('')}</div>`:''}
 async function momentsList(){const r=await api('/api/moments',{source:$('#src').value,type:S.mtype,offset:S.offset,limit:100});
@@ -5104,8 +5347,22 @@ function step(d){if(!HIT||!HIT.order.length)return;$('#mode').value='find';FI=(F
 $('#prevM').onclick=()=>step(-1);$('#nextM').onclick=()=>step(1);
 $('#mode').onchange=()=>{FI=0;spaceView()};
 $('#q').onkeydown=e=>{if(e.key==='Enter'&&S.view==='space'){e.preventDefault();step(e.shiftKey?-1:1)}};
+function dupLine(d){if(!d)return'';const i=d.items,m=d.moments,f=d.files;
+ return `<div class=m>records: <b>${i.base}</b> base${i.base_with_mirrors?` (<span class=dup>${i.base_with_mirrors} with duplicates elsewhere</span>)`:''} · <span class=mir>${i.mirror} mirror</span>
+ · moments: <b>${m.base}</b> base · <span class=mir>${m.mirror} mirror</span>${d.moments_same_id_other_content?` · <span class=warn>${d.moments_same_id_other_content} same id, other content (kept as variants)</span>`:''}
+ ${d.visits&&d.visits.new!=null?` · visits: <b>${d.visits.new}</b> new · <span class=mir>${d.visits.already_held} already held</span>`:''}
+ · files: <span class=mir>${f.mirror} mirror (${(f.mirror_bytes/1e6).toFixed(1)} MB, ${f.mirror_linked} linked)</span>${f.base_with_mirrors?` · base for ${f.base_with_mirrors}`:''}</div>`}
 async function sourcesView(){const r=await api('/api/sources');$('#chips').innerHTML=`<span class=m>${r.stats?r.stats.moments+' moments · '+r.stats.items+' items':''}</span>`;
- $('#list').innerHTML=r.sources.map(s=>`<div class=row><div class=t><span class=k>${esc(s.kind)}</span>${esc(s.label)}</div><div class=m>${day(s.imported_at)} · ${esc(JSON.stringify(s.stats))}</div><div class=u>${esc(s.origin)}${s.sha256?' · sha256 '+s.sha256.slice(0,16)+'…':''}</div></div>`).join('')||'<div class=empty>No sources yet.</div>';$('#detail').innerHTML='<div class=empty>Sources are kept verbatim under sources/; the index is rebuilt from them with <code>ownurls space reindex</code>.</div>'}
+ const dups=Object.fromEntries((r.dups||[]).map(d=>[d.source,d]));
+ $('#list').innerHTML=r.sources.map(s=>`<div class=row data-id="${esc(s.id)}"><div class=t><span class=k>${esc(s.kind)}</span>${esc(s.label)}</div><div class=m>${day(s.imported_at)} · ${esc(JSON.stringify(s.stats))}</div>${dupLine(dups[s.id])}<div class=u>${esc(s.origin)}${s.sha256?' · sha256 '+s.sha256.slice(0,16)+'…':''}</div></div>`).join('')||'<div class=empty>No sources yet.</div>';
+ $('#detail').innerHTML='<div class=empty>Sources are kept verbatim under sources/; the index is rebuilt from them with <code>ownurls space reindex</code>. Identical records are stored once: the first source holding one is its <b>base</b>, every other source holding it is a <b>mirror</b>. <code>ownurls space gc --mark</code> records identical files; <code>space gc</code> also hard-links them. Select a source to see its mirrors.</div>';
+ $('#list').querySelectorAll('.row').forEach(el=>el.onclick=()=>{sel(el);sourceDetail(el.dataset.id)})}
+async function sourceDetail(id){const d=await api('/api/source',{id});
+ const rec=(x,mirror)=>`<div class=tab><span class=k>${esc(x.kind)}</span>${esc(x.title||x.url)}<div class=u>${esc(x.url)}</div><div class=m>${day(x.time)} · ${esc(x.context||'')} · ${mirror?`<span class=mir>mirror of ${esc(x.base)} (${x.copies} cop${x.copies>1?'ies':'y'})</span>`:`<span class=dup>base · ${x.copies} duplicate${x.copies>1?'s':''} elsewhere</span>`}</div></div>`;
+ $('#detail').innerHTML=`<h2 style="font-size:15px">${esc(id)}</h2>${dupLine(d.report)}
+ <h3 style="font-size:13px">Mirrors: records identical to another source (first ${d.mirrors.length})</h3>${d.mirrors.map(x=>rec(x,true)).join('')||'<div class=m>none</div>'}
+ <h3 style="font-size:13px">Bases with duplicates elsewhere (first ${d.bases.length})</h3>${d.bases.map(x=>rec(x,false)).join('')||'<div class=m>none</div>'}
+ <h3 style="font-size:13px">Identical files (first ${d.files.length})</h3>${d.files.map(f=>`<div class=tab><div class=u>${esc(f.path)}</div><div class=m>${f.base_path===f.path?'':`<span class=mir>mirror of ${esc(f.base_path)}</span>`} · ${(f.size/1e3).toFixed(0)} kB · ${f.linked?'hard-linked':'marked'}</div></div>`).join('')||'<div class=m>none recorded; run <code>ownurls space gc --mark</code></div>'}`}
 api('/api/sources').then(r=>{$('#name').textContent=r.name||'ownurls';document.title='ownurls · '+(r.name||'')});render();
 </script></body></html>"##;
 
