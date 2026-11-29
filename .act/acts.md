@@ -35,6 +35,7 @@
   - [x] `act04` Discover all profiles from Local State #status/closed
   - [x] `act03` Archive raw Chrome profile files verbatim with sha256 manifest #status/closed
   - [x] `act02` Scaffold Cargo project with CLI and version #status/closed
+- [ ] `act36` act01 #status/open
 
 ## Authors
 - actor01 Local/User #actor/actor01
@@ -212,6 +213,9 @@
 - 2026-11-29T00:01:52+02 #actor/actor01 created title="Icons, Journeys, tabs from History, merged searches, identical-data dedup"
 - 2026-11-29T00:01:52+02 #actor/actor01 moved parent="act01"
 - 2026-11-29T00:01:52+02 #actor/actor01 closed reason="favicon endpoint from archived Favicons DB; Journeys 1558+3895 named by sites; Tabs from History 2797+3869 tabs incl. closed (annotations filled across imports via ON CONFLICT coalesce); searches merged per term with engines as details; items unique on identical (kind,url,title,time,context): 216850->105209; space gc linked 287 identical files (289 MB); 8 Session Buddy originals still SAFE TO DELETE after gc; tree build 2.3s (missing visits(profile,visit_id) index fixed), disk-cached"
+
+### act36
+- 2026-11-29T11:00:15+02 #actor/actor01 created title="act01"
 
 ## Graph
 

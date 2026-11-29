@@ -3787,18 +3787,30 @@ pub fn fts_query(q: &str) -> String {
 }
 
 pub fn search(c: &Connection, q: &str, kind: &str, source_kind: &str, sort: &str, limit: i64, offset: i64) -> Result<Value> {
+    Ok(json!({"results": search_rows(c, q, kind, source_kind, sort, limit, offset)?, "facets": facets(c, q, source_kind)?}))
+}
+
+/// One page of search results (urls grouped per kind), without the facet counts.
+pub fn search_rows(c: &Connection, q: &str, kind: &str, source_kind: &str, sort: &str, limit: i64, offset: i64) -> Result<Vec<Value>> {
     let fts = fts_query(q);
+    // Only the columns used below: `data` (full histories as JSON) would be copied for every row.
+    let cols = "i.kind, i.url, i.title, i.time, i.first_seen, i.last_seen, i.seen, i.context, i.moment_id, i.source_kind";
     let base = if fts.is_empty() {
-        "SELECT i.*, 0.0 AS r FROM items i".to_string()
+        format!("SELECT {cols}, 0.0 AS r FROM items i")
     } else {
-        "SELECT i.*, bm25(items_fts) AS r FROM items_fts JOIN items i ON i.id = items_fts.rowid WHERE items_fts MATCH ?1".to_string()
+        format!("SELECT {cols}, bm25(items_fts) AS r FROM items_fts JOIN items i ON i.id = items_fts.rowid WHERE items_fts MATCH ?1")
     };
-    let filter = "(?2 = '' OR kind = ?2) AND (?3 = '' OR source_kind = ?3 OR source_kind = '*')";
+    // A literal `kind = ?2` (not `?2 = '' OR kind = ?2`) lets SQLite read one kind from the
+    // (kind, url, ...) index instead of scanning every item.
+    let kind_filter = if kind.is_empty() { "?2 = ''" } else { "kind = ?2" };
+    let filter = format!("{kind_filter} AND (?3 = '' OR source_kind = ?3 OR source_kind = '*')");
     let order = if sort == "time" || fts.is_empty() { "t DESC" } else { "r ASC" };
-    let sql = format!(
-        "WITH m AS MATERIALIZED ({base}) SELECT kind, url, max(title), max(coalesce(last_seen, time)) AS t, min(coalesce(first_seen, time)), sum(seen), count(*), max(context), min(r) AS r, max(moment_id)
-         FROM m WHERE {filter} GROUP BY kind, url ORDER BY {order} LIMIT ?4 OFFSET ?5"
-    );
+    let select = "SELECT kind, url, max(title), max(coalesce(last_seen, time)) AS t, min(coalesce(first_seen, time)), sum(seen), count(*), max(context), min(r) AS r, max(moment_id)";
+    let sql = if fts.is_empty() {
+        format!("{select} FROM ({base}) WHERE {filter} GROUP BY kind, url ORDER BY {order} LIMIT ?4 OFFSET ?5")
+    } else {
+        format!("WITH m AS MATERIALIZED ({base}) {select} FROM m WHERE {filter} GROUP BY kind, url ORDER BY {order} LIMIT ?4 OFFSET ?5")
+    };
     let mut st = c.prepare(&sql)?;
     let rows: Vec<Value> = st
         .query_map(params![fts, kind, source_kind, limit, offset], |r| {
@@ -3807,11 +3819,22 @@ pub fn search(c: &Connection, q: &str, kind: &str, source_kind: &str, sort: &str
                 "rows": r.get::<_, i64>(6)?, "context": r.get::<_, Option<String>>(7)?, "moment": r.get::<_, Option<i64>>(9)?}))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let facet_sql = format!("WITH m AS MATERIALIZED ({base}) SELECT kind, count(DISTINCT url) FROM m WHERE (?3 = '' OR source_kind = ?3 OR source_kind = '*') AND (?2 = '' OR 1) GROUP BY kind");
-    let mut fst = c.prepare(&facet_sql)?;
-    let facets: serde_json::Map<String, Value> =
-        fst.query_map(params![fts, "", source_kind], |r| Ok((r.get::<_, String>(0)?, json!(r.get::<_, i64>(1)?))))?.collect::<rusqlite::Result<_>>()?;
-    Ok(json!({"results": rows, "facets": facets}))
+    Ok(rows)
+}
+
+/// Distinct urls per kind for a query; independent of the kind filter, so callers can reuse it.
+pub fn facets(c: &Connection, q: &str, source_kind: &str) -> Result<serde_json::Map<String, Value>> {
+    let fts = fts_query(q);
+    let source = "(?2 = '' OR source_kind = ?2 OR source_kind = '*')";
+    let sql = if fts.is_empty() {
+        format!("SELECT kind, count(DISTINCT url) FROM items WHERE {source} AND ?1 = '' GROUP BY kind")
+    } else {
+        format!("WITH m AS MATERIALIZED (SELECT i.kind, i.url, i.source_kind FROM items_fts JOIN items i ON i.id = items_fts.rowid WHERE items_fts MATCH ?1)
+                 SELECT kind, count(DISTINCT url) FROM m WHERE {source} GROUP BY kind")
+    };
+    let mut st = c.prepare(&sql)?;
+    let out = st.query_map(params![fts, source_kind], |r| Ok((r.get::<_, String>(0)?, json!(r.get::<_, i64>(1)?))))?.collect::<rusqlite::Result<_>>()?;
+    Ok(out)
 }
 
 pub fn url_detail(c: &Connection, url: &str) -> Result<Value> {
@@ -5066,7 +5089,7 @@ fn handle(space_root: &std::path::Path, mut stream: TcpStream) -> Result<()> {
     let space = Space::open(space_root)?;
     let c = space.connect()?;
     let result: Result<Value> = match path {
-        "/api/search" => space::search(&c, &get("q"), &get("kind"), &get("source"), &get("sort"), num("limit", 50).min(500), num("offset", 0)),
+        "/api/search" => cached_search(&space, &c, &get("q"), &get("kind"), &get("source"), &get("sort"), num("limit", 50).min(500), num("offset", 0)),
         "/api/url" => space::url_detail(&c, &get("url")),
         "/api/moments" => space::moments(&c, &get("source"), &get("type"), num("limit", 100).min(1000), num("offset", 0)),
         "/api/moment" => space::moment(&c, num("id", 0)),
@@ -5170,6 +5193,42 @@ pub struct View {
 }
 
 /// Flat tree view for the lazy UI, rebuilt only when the index changes.
+/// Browsing without a query aggregates every item (~0.6 s on 100k items), so those pages are kept
+/// until the index file changes. Queries with words go through FTS and are fast uncached.
+#[allow(clippy::too_many_arguments)]
+fn cached_search(space: &Space, c: &rusqlite::Connection, q: &str, kind: &str, source: &str, sort: &str, limit: i64, offset: i64) -> Result<Value> {
+    use std::sync::Mutex;
+    if !q.trim().is_empty() {
+        return space::search(c, q, kind, source, sort, limit, offset);
+    }
+    static PAGES: Mutex<Option<(String, HashMap<String, Value>)>> = Mutex::new(None);
+    let key = format!("{:?}", std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok());
+    // Without a query the order is always newest first, whatever `sort` says. Facet counts don't
+    // depend on the kind filter, so they are kept once per source filter.
+    let get = |entry: &str, compute: &dyn Fn() -> Result<Value>| -> Result<Value> {
+        if let Some((k, m)) = PAGES.lock().unwrap().as_ref() {
+            if *k == key {
+                if let Some(v) = m.get(entry) {
+                    return Ok(v.clone());
+                }
+            }
+        }
+        let v = compute()?;
+        let mut guard = PAGES.lock().unwrap();
+        match guard.as_mut() {
+            Some((k, m)) if *k == key => {
+                m.insert(entry.to_string(), v.clone());
+            }
+            _ => *guard = Some((key.clone(), HashMap::from([(entry.to_string(), v.clone())]))),
+        }
+        Ok(v)
+    };
+    let _ = sort;
+    let rows = get(&format!("rows|{kind}|{source}|{limit}|{offset}"), &|| Ok(json!(space::search_rows(c, "", kind, source, "", limit, offset)?)))?;
+    let facets = get(&format!("facets|{source}"), &|| Ok(Value::Object(space::facets(c, "", source)?)))?;
+    Ok(json!({"results": rows, "facets": facets}))
+}
+
 /// Per-source base/mirror report, recomputed only when the index file changes (import, reindex, gc).
 fn cached_report(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::Arc<Vec<Value>>> {
     use std::sync::{Arc, Mutex};
@@ -5216,6 +5275,7 @@ pub fn serve(space_root: &std::path::Path, port: u16) -> Result<()> {
         let r = Space::open(&root).and_then(|s| {
             let c = s.connect()?;
             cached_report(&s, &c)?;
+            cached_search(&s, &c, "", "", "", "", 50, 0)?;
             cached_view(&s, &c).map(|v| (v.flat.nodes.len(), v.containers.len()))
         });
         match r {
