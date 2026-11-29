@@ -4482,28 +4482,40 @@ pub fn gc_text(r: &Value) -> String {
 pub fn duplicate_report(c: &Connection) -> Result<Vec<Value>> {
     let ids: Vec<(String, Option<String>)> =
         c.prepare("SELECT id, stats FROM sources ORDER BY imported_at")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    // One grouped pass per measure (not one scan per source): key -> source -> count.
+    let mut by: HashMap<String, HashMap<String, i64>> = HashMap::new();
+    let mut grouped = |key: &str, sql: &str| -> Result<()> {
+        let mut st = c.prepare(sql)?;
+        let m = st.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, i64>(1)?)))?.collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        by.insert(key.to_string(), m);
+        Ok(())
+    };
+    for tbl in ["items", "moments"] {
+        grouped(&format!("{tbl}.base"), &format!("SELECT source_id, count(*) FROM {tbl} GROUP BY source_id"))?;
+        grouped(&format!("{tbl}.base_with_mirrors"), &format!("SELECT t.source_id, count(DISTINCT m.row_id) FROM mirrors m JOIN {tbl} t ON t.id=m.row_id WHERE m.tbl='{tbl}' GROUP BY t.source_id"))?;
+        grouped(&format!("{tbl}.mirror"), &format!("SELECT source_id, count(*) FROM mirrors WHERE tbl='{tbl}' GROUP BY source_id"))?;
+    }
+    grouped("moments_differs", "SELECT source_id, count(*) FROM mirrors WHERE tbl='moments_differs' GROUP BY source_id")?;
+    grouped("files.mirror", "SELECT source_id, count(*) FROM file_dups GROUP BY source_id")?;
+    grouped("files.mirror_bytes", "SELECT source_id, sum(size) FROM file_dups GROUP BY source_id")?;
+    grouped("files.mirror_linked", "SELECT source_id, count(*) FROM file_dups WHERE linked=1 GROUP BY source_id")?;
+    grouped("files.base_with_mirrors", "SELECT base_source, count(DISTINCT base_path) FROM file_dups GROUP BY base_source")?;
+    let n = |key: &str, id: &str| by.get(key).and_then(|m| m.get(id)).copied().unwrap_or(0);
     let mut out = Vec::new();
     for (id, stats) in ids {
-        let n = |sql: &str| -> Result<i64> { Ok(c.query_row(sql, [&id], |r| r.get(0))?) };
         let stats: Value = stats.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
-        let records = |tbl: &str| -> Result<Value> {
-            Ok(json!({
-                "base": n(&format!("SELECT count(*) FROM {tbl} WHERE source_id=?1"))?,
-                "base_with_mirrors": n(&format!("SELECT count(DISTINCT m.row_id) FROM mirrors m JOIN {tbl} t ON t.id=m.row_id AND m.tbl='{tbl}' WHERE t.source_id=?1"))?,
-                "mirror": n(&format!("SELECT count(*) FROM mirrors WHERE source_id=?1 AND tbl='{tbl}'"))?,
-            }))
-        };
+        let records = |tbl: &str| json!({"base": n(&format!("{tbl}.base"), &id), "base_with_mirrors": n(&format!("{tbl}.base_with_mirrors"), &id), "mirror": n(&format!("{tbl}.mirror"), &id)});
         out.push(json!({
             "source": id,
-            "items": records("items")?,
-            "moments": records("moments")?,
-            "moments_same_id_other_content": n("SELECT count(*) FROM mirrors WHERE source_id=?1 AND tbl='moments_differs'")?,
+            "items": records("items"),
+            "moments": records("moments"),
+            "moments_same_id_other_content": n("moments_differs", &id),
             "visits": {"new": stats["visits_new"], "already_held": stats["visits_already_held"]},
             "files": {
-                "mirror": n("SELECT count(*) FROM file_dups WHERE source_id=?1")?,
-                "mirror_bytes": n("SELECT coalesce(sum(size),0) FROM file_dups WHERE source_id=?1")?,
-                "mirror_linked": n("SELECT count(*) FROM file_dups WHERE source_id=?1 AND linked=1")?,
-                "base_with_mirrors": n("SELECT count(DISTINCT base_path) FROM file_dups WHERE base_source=?1")?,
+                "mirror": n("files.mirror", &id),
+                "mirror_bytes": n("files.mirror_bytes", &id),
+                "mirror_linked": n("files.mirror_linked", &id),
+                "base_with_mirrors": n("files.base_with_mirrors", &id),
             },
         }));
     }
@@ -4512,8 +4524,8 @@ pub fn duplicate_report(c: &Connection) -> Result<Vec<Value>> {
 
 /// One source: its report and a page of its records that are mirrors (with their base and copy count)
 /// or bases with mirrors elsewhere.
-pub fn source_detail(c: &Connection, id: &str, limit: i64) -> Result<Value> {
-    let report = duplicate_report(c)?.into_iter().find(|r| r["source"] == id);
+pub fn source_detail(c: &Connection, id: &str, limit: i64, reports: &[Value]) -> Result<Value> {
+    let report = reports.iter().find(|r| r["source"] == id);
     let q = |sql: &str| -> Result<Vec<Value>> {
         let mut st = c.prepare(sql)?;
         let rows = st
@@ -4627,7 +4639,7 @@ mod tests {
         // An identical record from another source is a mirror of its base.
         let (url, title, time, context) = c.query_row("SELECT url, title, time, context FROM items WHERE kind='collection_link'", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))).unwrap();
         insert_item(&c, &idb, "session-buddy", ItemRow { kind: "collection_link", url: &url, title: &title, time: time.as_deref(), context: &context, moment: None, data: None }).unwrap();
-        let d = source_detail(&c, &idb, 10).unwrap();
+        let d = source_detail(&c, &idb, 10, &duplicate_report(&c).unwrap()).unwrap();
         assert_eq!(d["mirrors"][0]["base"], ida.as_str(), "{d}");
         assert_eq!(d["mirrors"][0]["copies"], 1);
         assert_eq!(url_detail(&c, &url).unwrap()["rows"][0]["mirrors"][0], idb.as_str());
@@ -5080,8 +5092,8 @@ fn handle(space_root: &std::path::Path, mut stream: TcpStream) -> Result<()> {
             let body = cached_tree(&space, &c)?;
             return Ok(respond(&mut stream, "200 OK", "application/json", body.as_bytes())?);
         }
-        "/api/sources" => space::sources(&c).map(|s| json!({"name": space.name(), "sources": s, "stats": space.stats().ok(), "dups": space::duplicate_report(&c).ok()})),
-        "/api/source" => space::source_detail(&c, &get("id"), num("limit", 300).min(2000)),
+        "/api/sources" => space::sources(&c).map(|s| json!({"name": space.name(), "sources": s, "stats": space.stats().ok(), "dups": cached_report(&space, &c).ok().map(|r| (*r).clone())})),
+        "/api/source" => cached_report(&space, &c).and_then(|r| space::source_detail(&c, &get("id"), num("limit", 300).min(2000), &r)),
         _ => {
             return Ok(respond(&mut stream, "404 Not Found", "text/plain", b"not found")?);
         }
@@ -5158,6 +5170,22 @@ pub struct View {
 }
 
 /// Flat tree view for the lazy UI, rebuilt only when the index changes.
+/// Per-source base/mirror report, recomputed only when the index file changes (import, reindex, gc).
+fn cached_report(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::Arc<Vec<Value>>> {
+    use std::sync::{Arc, Mutex};
+    static REPORT: Mutex<Option<(String, Arc<Vec<Value>>)>> = Mutex::new(None);
+    let key = format!("{:?}", std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok());
+    let mut guard = REPORT.lock().unwrap();
+    if let Some((k, v)) = guard.as_ref() {
+        if *k == key {
+            return Ok(v.clone());
+        }
+    }
+    let v = Arc::new(space::duplicate_report(c)?);
+    *guard = Some((key, v.clone()));
+    Ok(v)
+}
+
 fn cached_view(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::Arc<View>> {
     use std::sync::{Arc, Mutex};
     static VIEW: Mutex<Option<(String, Arc<View>)>> = Mutex::new(None);
@@ -5185,7 +5213,11 @@ pub fn serve(space_root: &std::path::Path, port: u16) -> Result<()> {
     let root = space_root.to_path_buf();
     std::thread::spawn(move || {
         let t = std::time::Instant::now();
-        let r = Space::open(&root).and_then(|s| { let c = s.connect()?; cached_view(&s, &c).map(|v| (v.flat.nodes.len(), v.containers.len())) });
+        let r = Space::open(&root).and_then(|s| {
+            let c = s.connect()?;
+            cached_report(&s, &c)?;
+            cached_view(&s, &c).map(|v| (v.flat.nodes.len(), v.containers.len()))
+        });
         match r {
             Ok((n, b)) => eprintln!("ownurls: tree ready: {n} nodes, containers {b} bytes, in {:.2}s", t.elapsed().as_secs_f64()),
             Err(e) => eprintln!("ownurls: tree failed: {e:#}"),
