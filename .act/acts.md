@@ -1,6 +1,7 @@
 # Acts
 
 - [ ] `act01` Lossless Chrome browser-state import in Rust #status/open
+  - [ ] `act44` Prepare ownurls for a public release: no personal servers, paths or private context #status/open
   - [ ] `act43` Check the user's own Tab Tracker (vaultmark) and Session Voyeur extensions as sources or helpers #status/open
   - [x] `act42` Back up and resync a space safely: XDG-style data/cache split inside the space #status/closed
   - [ ] `act41` Raw model as url rows; tree and views are pivots with lifecycle (opened, closed, deleted) #status/open
@@ -256,6 +257,10 @@
 - 2026-11-29T12:10:20+02 #actor/actor01 created title="Check the user's own Tab Tracker (vaultmark) and Session Voyeur extensions as sources or helpers"
 - 2026-11-29T12:10:20+02 #actor/actor01 moved parent="act01"
 
+### act44
+- 2026-11-29T12:42:20+02 #actor/actor01 created title="Prepare ownurls for a public release: no personal servers, paths or private context"
+- 2026-11-29T12:42:20+02 #actor/actor01 moved parent="act01"
+
 ## Graph
 
 | Relation | From | To |
@@ -298,6 +303,7 @@
 | `contains` | `act01` | `act41` |
 | `contains` | `act01` | `act42` |
 | `contains` | `act01` | `act43` |
+| `contains` | `act01` | `act44` |
 | `contains` | `act17` | `act18` |
 | `contains` | `act17` | `act19` |
 | `contains` | `act17` | `act20` |
@@ -348,6 +354,7 @@ flowchart LR
   act41["act41 Raw model as url rows; tree and views are pivots with lifecycle (opened, closed, deleted)"]
   act42["act42 Back up and resync a space safely: XDG-style data/cache split inside the space"]
   act43["act43 Check the user's own Tab Tracker (vaultmark) and Session Voyeur extensions as sources or helpers"]
+  act44["act44 Prepare ownurls for a public release: no personal servers, paths or private context"]
   act01 -->|contains| act02
   act01 -->|contains| act03
   act01 -->|contains| act04
@@ -386,6 +393,7 @@ flowchart LR
   act01 -->|contains| act41
   act01 -->|contains| act42
   act01 -->|contains| act43
+  act01 -->|contains| act44
   act17 -->|contains| act18
   act17 -->|contains| act19
   act17 -->|contains| act20
