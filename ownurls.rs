@@ -207,9 +207,14 @@ fn run(cli: Cli) -> Result<()> {
 
 /// Git Bash / MSYS spell `E:\x` as `/e/x`; Windows can't open that, and the shell doesn't always
 /// convert it (for example when ownurls is started through rbang). Accept it on Windows, also in
-/// `--opt=/e/x`.
+/// `--opt=/e/x`. Elsewhere arguments are left alone: there `/e/x` is a real absolute path and
+/// `e:/x` or `e:\x` are plain relative paths.
 fn msys_path(arg: String) -> String {
-    if !cfg!(windows) {
+    msys_path_on(arg, cfg!(windows))
+}
+
+fn msys_path_on(arg: String, windows: bool) -> String {
+    if !windows {
         return arg;
     }
     let convert = |p: &str| -> Option<String> {
@@ -230,11 +235,20 @@ fn msys_path(arg: String) -> String {
     arg
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod msys_tests {
     #[test]
+    fn elsewhere_paths_are_left_as_given() {
+        let m = |s: &str| super::msys_path_on(s.to_string(), false);
+        assert_eq!(m("/e/home/x"), "/e/home/x", "a real absolute path on Linux");
+        assert_eq!(m("e:/x"), "e:/x");
+        assert_eq!(m("e:\\x"), "e:\\x");
+        assert!(std::path::Path::new("e:/x").is_relative() || cfg!(windows));
+    }
+
+    #[test]
     fn converts_git_bash_paths_only() {
-        let m = |s: &str| super::msys_path(s.to_string());
+        let m = |s: &str| super::msys_path_on(s.to_string(), true);
         assert_eq!(m("/e/home/me/ownurls-space"), "E:/home/me/ownurls-space");
         assert_eq!(m("/d"), "D:/");
         assert_eq!(m("--space=/e/x"), "--space=E:/x");
