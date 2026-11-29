@@ -57,7 +57,10 @@ Paths work in both styles on Windows (`E:/x`, `E:\x`, Git Bash `/e/x`).
 compression). Copy it at any time except while gc runs. The server and imports can keep running.
 
 ```bash
-rsync -a E:/home/me/ownurls-space/data/ /f/backup/ownurls-space/data/      # Git Bash
+# to another machine over ssh (on Windows: an MSYS2 rsync with an MSYS2 ssh, never Windows OpenSSH)
+rsync --itemize-changes --recursive --links --times --no-perms --modify-window=1 --partial \
+  --rsh="ssh -p <port>" <space>/data <user>@<host>:<backup-dir>/
+rsync -a <space>/data/ <other-disk>/ownurls-space/data/                         # another local disk
 robocopy ~\ownurls-space\data F:\backup\ownurls-space\data /E      # cmd
 rbang ownurls.rs space reindex F:/backup/ownurls-space                          # only when you use the copy
 ```
