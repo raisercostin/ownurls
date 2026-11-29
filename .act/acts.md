@@ -1,6 +1,7 @@
 # Acts
 
 - [ ] `act01` Lossless Chrome browser-state import in Rust #status/open
+  - [ ] `act42` Back up and resync a space safely: XDG-style data/cache split inside the space #status/open
   - [ ] `act41` Raw model as url rows; tree and views are pivots with lifecycle (opened, closed, deleted) #status/open
   - [ ] `act40` Measure whether Android Chrome syncs all its tabs #status/open
   - [ ] `act39` Export consolidated windows and tab groups as an ownurls bookmarks folder #status/open
@@ -245,6 +246,10 @@
 - 2026-11-29T11:46:39+02 #actor/actor01 created title="Raw model as url rows; tree and views are pivots with lifecycle (opened, closed, deleted)"
 - 2026-11-29T11:46:39+02 #actor/actor01 moved parent="act01"
 
+### act42
+- 2026-11-29T11:58:40+02 #actor/actor01 created title="Back up and resync a space safely: XDG-style data/cache split inside the space"
+- 2026-11-29T11:58:40+02 #actor/actor01 moved parent="act01"
+
 ## Graph
 
 | Relation | From | To |
@@ -285,6 +290,7 @@
 | `contains` | `act01` | `act39` |
 | `contains` | `act01` | `act40` |
 | `contains` | `act01` | `act41` |
+| `contains` | `act01` | `act42` |
 | `contains` | `act17` | `act18` |
 | `contains` | `act17` | `act19` |
 | `contains` | `act17` | `act20` |
@@ -333,6 +339,7 @@ flowchart LR
   act39["act39 Export consolidated windows and tab groups as an ownurls bookmarks folder"]
   act40["act40 Measure whether Android Chrome syncs all its tabs"]
   act41["act41 Raw model as url rows; tree and views are pivots with lifecycle (opened, closed, deleted)"]
+  act42["act42 Back up and resync a space safely: XDG-style data/cache split inside the space"]
   act01 -->|contains| act02
   act01 -->|contains| act03
   act01 -->|contains| act04
@@ -369,6 +376,7 @@ flowchart LR
   act01 -->|contains| act39
   act01 -->|contains| act40
   act01 -->|contains| act41
+  act01 -->|contains| act42
   act17 -->|contains| act18
   act17 -->|contains| act19
   act17 -->|contains| act20
