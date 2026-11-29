@@ -1,6 +1,11 @@
 # Acts
 
 - [ ] `act01` Lossless Chrome browser-state import in Rust #status/open
+  - [ ] `act41` Raw model as url rows; tree and views are pivots with lifecycle (opened, closed, deleted) #status/open
+  - [ ] `act40` Measure whether Android Chrome syncs all its tabs #status/open
+  - [ ] `act39` Export consolidated windows and tab groups as an ownurls bookmarks folder #status/open
+  - [ ] `act38` Compress raw Chrome sources (History and other databases) like Session Buddy ones #status/open
+  - [x] `act37` Store Session Buddy sources compressed as .zst (lossless, verified by sha256) #status/closed
   - [ ] `act36` Consolidate: clean windows, tab groups and tabs with history; remove duplicate tabs #status/open
   - [x] `act35` Icons, Journeys, tabs from History, merged searches, identical-data dedup #status/closed
   - [x] `act34` Lazy tree: load containers only, fetch urls per node and search on the server #status/closed
@@ -219,6 +224,27 @@
 - 2026-11-29T11:04:51+02 #actor/actor01 updated title="Consolidate: clean windows, tab groups and tabs with history; remove duplicate tabs"
 - 2026-11-29T11:04:51+02 #actor/actor01 moved parent="act01"
 
+### act37
+- 2026-11-29T11:23:58+02 #actor/actor01 created title="Store Session Buddy sources compressed as .zst (lossless, verified by sha256)"
+- 2026-11-29T11:23:58+02 #actor/actor01 moved parent="act01"
+- 2026-11-29T11:58:12+02 #actor/actor01 closed reason="36 Session Buddy sources 3,914 MB -> 37 MB (~105x), each round-tripped to its sha256 before the plain copy was removed; all 36 originals verify SAFE TO DELETE from the .zst copies; rejected options A/C/D/B+ recorded in the act."
+
+### act38
+- 2026-11-29T11:23:58+02 #actor/actor01 created title="Compress raw Chrome sources (History and other databases) like Session Buddy ones"
+- 2026-11-29T11:23:58+02 #actor/actor01 moved parent="act01"
+
+### act39
+- 2026-11-29T11:27:49+02 #actor/actor01 created title="Export consolidated windows and tab groups as an ownurls bookmarks folder"
+- 2026-11-29T11:27:49+02 #actor/actor01 moved parent="act01"
+
+### act40
+- 2026-11-29T11:27:49+02 #actor/actor01 created title="Measure whether Android Chrome syncs all its tabs"
+- 2026-11-29T11:27:49+02 #actor/actor01 moved parent="act01"
+
+### act41
+- 2026-11-29T11:46:39+02 #actor/actor01 created title="Raw model as url rows; tree and views are pivots with lifecycle (opened, closed, deleted)"
+- 2026-11-29T11:46:39+02 #actor/actor01 moved parent="act01"
+
 ## Graph
 
 | Relation | From | To |
@@ -254,6 +280,11 @@
 | `contains` | `act01` | `act34` |
 | `contains` | `act01` | `act35` |
 | `contains` | `act01` | `act36` |
+| `contains` | `act01` | `act37` |
+| `contains` | `act01` | `act38` |
+| `contains` | `act01` | `act39` |
+| `contains` | `act01` | `act40` |
+| `contains` | `act01` | `act41` |
 | `contains` | `act17` | `act18` |
 | `contains` | `act17` | `act19` |
 | `contains` | `act17` | `act20` |
@@ -297,6 +328,11 @@ flowchart LR
   act34["act34 Lazy tree: load containers only, fetch urls per node and search on the server"]
   act35["act35 Icons, Journeys, tabs from History, merged searches, identical-data dedup"]
   act36["act36 Consolidate: clean windows, tab groups and tabs with history; remove duplicate tabs"]
+  act37["act37 Store Session Buddy sources compressed as .zst (lossless, verified by sha256)"]
+  act38["act38 Compress raw Chrome sources (History and other databases) like Session Buddy ones"]
+  act39["act39 Export consolidated windows and tab groups as an ownurls bookmarks folder"]
+  act40["act40 Measure whether Android Chrome syncs all its tabs"]
+  act41["act41 Raw model as url rows; tree and views are pivots with lifecycle (opened, closed, deleted)"]
   act01 -->|contains| act02
   act01 -->|contains| act03
   act01 -->|contains| act04
@@ -328,6 +364,11 @@ flowchart LR
   act01 -->|contains| act34
   act01 -->|contains| act35
   act01 -->|contains| act36
+  act01 -->|contains| act37
+  act01 -->|contains| act38
+  act01 -->|contains| act39
+  act01 -->|contains| act40
+  act01 -->|contains| act41
   act17 -->|contains| act18
   act17 -->|contains| act19
   act17 -->|contains| act20

@@ -1,6 +1,6 @@
 //DESCRIPTION Lossless import of Chrome profiles, windows, tab groups, tabs with navigation history, bookmarks and history
 //DEPS anyhow:1 base64:0.23 hex:0.4 sha2:0.11 serde_json:1 chrono:0.4 rusty-leveldb:4
-//DEPS rusqlite:0.43:bundled serde:1:derive clap:4:derive
+//DEPS rusqlite:0.43:bundled serde:1:derive clap:4:derive zstd:0.13:zstdmt
 
 //! ownurls: lossless import of Chrome profiles, windows, tab groups, tabs (with back/forward
 //! history), recently closed entries, saved tab groups, bookmarks and history.
@@ -99,10 +99,7 @@ fn run(cli: Cli) -> Result<()> {
     match &cli.command {
         Command::ImportSessionBuddy { space, files } => {
             let sp = space::Space::open(space)?;
-            for f in files {
-                let (id, added, stats) = sp.add_session_buddy(f)?;
-                println!("{} {id} {stats}", if added { "added  " } else { "skipped (identical copy already in space)" });
-            }
+            sp.add_session_buddies(files, |_, id, added, stats| println!("{} {id} {stats}", if added { "added  " } else { "skipped (identical copy already in space)" }))?;
             println!("{:?}", sp.stats()?);
         }
         Command::Space { action } => match action {
@@ -2942,7 +2939,8 @@ struct SbFile {
 #[derive(Deserialize)]
 struct SbCollection {
     id: String,
-    created: i64,
+    #[serde(default)]
+    created: Option<i64>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -2952,7 +2950,9 @@ struct SbCollection {
 #[derive(Deserialize)]
 struct SbSnapshot {
     id: Value,
-    created: i64,
+    /// Some 2024 exports omit it; their numeric ids are then the creation time in ms.
+    #[serde(default)]
+    created: Option<i64>,
     #[serde(rename = "type", default)]
     ty: Option<String>,
     #[serde(default)]
@@ -3023,8 +3023,7 @@ fn sb_windows(ws: &[SbWindow]) -> Vec<MWindow> {
 }
 
 fn read_sb(path: &Path) -> Result<SbFile> {
-    let f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let sb: SbFile = serde_json::from_reader(std::io::BufReader::new(f)).with_context(|| format!("parse {}", path.display()))?;
+    let sb: SbFile = serde_json::from_reader(open_archived(path)?).with_context(|| format!("parse {}", path.display()))?;
     if sb.format.as_deref().is_some_and(|f| !f.starts_with("nxs.json")) {
         bail!("{}: unsupported format {:?}", path.display(), sb.format);
     }
@@ -3080,8 +3079,63 @@ impl Space {
         self.root.join("sources").join("session-buddy")
     }
 
+    /// Session Buddy sources still stored uncompressed: (source id, file, sha256, bytes).
+    fn uncompressed_sb(&self) -> Vec<(String, PathBuf, String, u64)> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(self.sb_root()).into_iter().flatten().flatten() {
+            let Some(meta) = read_json(&e.path().join("source.json")) else { continue };
+            let (Some(name), Some(sha)) = (meta["file"].as_str(), meta["sha256"].as_str()) else { continue };
+            let f = e.path().join(name);
+            if let Ok(m) = fs::metadata(&f) {
+                out.push((format!("session-buddy/{}", e.file_name().to_string_lossy()), f, sha.to_string(), m.len()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Compress uncompressed Session Buddy sources to .zst (lossless, verified by sha256).
+    /// With `mark`, only lists what would be compressed.
+    pub fn compress_sources(&self, mark: bool) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        for (id, f, sha, len) in self.uncompressed_sb() {
+            if mark {
+                out.push(json!({"source": id, "bytes": len, "compressed": null}));
+                continue;
+            }
+            let t = std::time::Instant::now();
+            let (orig, comp) = compress_archived(&f, &sha)?;
+            eprintln!("ownurls: compressed {id}: {:.1} MB -> {:.1} MB in {:.1}s", orig as f64 / 1e6, comp as f64 / 1e6, t.elapsed().as_secs_f64());
+            out.push(json!({"source": id, "bytes": orig, "compressed": comp}));
+        }
+        Ok(out)
+    }
+
     /// Copy a Session Buddy backup into the space (skipped when an identical copy exists) and index it.
     pub fn add_session_buddy(&self, file: &Path) -> Result<(String, bool, Value)> {
+        let r = self.add_session_buddy_no_seen(file)?;
+        if r.1 {
+            rebuild_seen(&mut self.connect()?)?;
+        }
+        Ok(r)
+    }
+
+    /// Several backups: the per-url `seen` summary scans every moment, so it is rebuilt once at the
+    /// end instead of after each file (which made a batch O(files × moments)).
+    pub fn add_session_buddies(&self, files: &[PathBuf], mut each: impl FnMut(&Path, &str, bool, &Value)) -> Result<()> {
+        let mut any = false;
+        for f in files {
+            let (id, added, stats) = self.add_session_buddy_no_seen(f)?;
+            any |= added;
+            each(f, &id, added, &stats);
+        }
+        if any {
+            rebuild_seen(&mut self.connect()?)?;
+        }
+        Ok(())
+    }
+
+    fn add_session_buddy_no_seen(&self, file: &Path) -> Result<(String, bool, Value)> {
         let tmp = self.sb_root().join(format!(".incoming-{}", std::process::id()));
         let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("backup.json".into());
         let (_, sha) = crate::archive::copy_hash(file, &tmp.join(&name)).with_context(|| format!("copy {}", file.display()))?;
@@ -3094,9 +3148,8 @@ impl Space {
         fs::rename(&tmp, &dir)?;
         let meta = json!({"kind": "session-buddy", "file": name, "sha256": sha, "origin": file.to_string_lossy(), "imported_at": now()});
         fs::write(dir.join("source.json"), serde_json::to_string_pretty(&meta)?)?;
-        let mut c = self.connect()?;
-        let stats = index_sb(&mut c, &id, &dir)?;
-        rebuild_seen(&mut c)?;
+        compress_archived(&dir.join(&name), &sha)?;
+        let stats = index_sb(&mut self.connect()?, &id, &dir)?;
         Ok((id, true, stats))
     }
 
@@ -3152,8 +3205,10 @@ impl Space {
             if e.file_name().to_string_lossy().starts_with(&sha[..12]) {
                 let meta: Value = serde_json::from_slice(&fs::read(e.path().join("source.json"))?)?;
                 let archived = e.path().join(meta["file"].as_str().unwrap_or_default());
-                let (asize, asha) = hash_file(&archived)?;
-                copy = Some(json!({"path": archived.to_string_lossy(), "size": asize, "sha256": asha, "identical": asha == sha && asize == size}));
+                // Re-hash the original bytes, decompressing when the copy is stored as .zst.
+                let (asize, asha) = hash_reader(open_archived(&archived)?)?;
+                let stored = if archived.is_file() { archived.clone() } else { zst_path(&archived) };
+                copy = Some(json!({"path": stored.to_string_lossy(), "stored_bytes": fs::metadata(&stored)?.len(), "size": asize, "sha256": asha, "identical": asha == sha && asize == size}));
             }
         }
         let identical = copy.as_ref().is_some_and(|c| c["identical"] == true);
@@ -3163,7 +3218,9 @@ impl Space {
         let mut check = |ext: String, windows: Vec<MWindow>| -> Result<()> {
             // The moment itself or a variant kept because another source had other content under the same id.
             let rows: Vec<String> = c
-                .prepare_cached("SELECT data FROM moments WHERE ext_id=?1 OR substr(ext_id, 1, length(?1) + 1) = ?1 || '@'")?
+                // Variants are `<ext>@<source>`: a range on the unique ext_id index ('@' < 'A'),
+                // not substr(), which would scan every moment for every moment checked.
+                .prepare_cached("SELECT data FROM moments WHERE ext_id = ?1 OR (ext_id >= ?1 || '@' AND ext_id < ?1 || 'A')")?
                 .query_map([&ext], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             if rows.is_empty() {
@@ -3194,10 +3251,60 @@ impl Space {
     }
 }
 
+/// The `.zst` twin of an archived file.
+fn zst_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".zst");
+    PathBuf::from(s)
+}
+
+/// Read an archived source file, plain or stored compressed as `<path>.zst`, as its original bytes.
+pub fn open_archived(path: &Path) -> Result<Box<dyn std::io::Read>> {
+    if path.is_file() {
+        let f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+        return Ok(Box::new(std::io::BufReader::with_capacity(1 << 20, f)));
+    }
+    let z = zst_path(path);
+    let f = fs::File::open(&z).with_context(|| format!("open {} (or {})", path.display(), z.display()))?;
+    let mut d = zstd::stream::read::Decoder::new(f)?;
+    d.window_log_max(31)?;
+    Ok(Box::new(std::io::BufReader::with_capacity(1 << 20, d)))
+}
+
+/// Compress an archived file to `<path>.zst` and remove the original, but only after the
+/// compressed file decompresses to the same sha256. Returns (original bytes, compressed bytes).
+pub fn compress_archived(path: &Path, expected_sha: &str) -> Result<(u64, u64)> {
+    let z = zst_path(path);
+    let tmp = PathBuf::from(format!("{}.tmp", z.display()));
+    {
+        let mut src = std::io::BufReader::with_capacity(1 << 20, fs::File::open(path)?);
+        let mut enc = zstd::stream::write::Encoder::new(std::io::BufWriter::new(fs::File::create(&tmp)?), 19)?;
+        enc.multithread(std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4))?;
+        enc.long_distance_matching(true)?;
+        enc.window_log(27)?;
+        enc.include_checksum(true)?;
+        std::io::copy(&mut src, &mut enc)?;
+        use std::io::Write;
+        enc.finish()?.flush()?;
+    }
+    let mut d = zstd::stream::read::Decoder::new(fs::File::open(&tmp)?)?;
+    d.window_log_max(31)?;
+    let (size, sha) = hash_reader(d)?;
+    if sha != expected_sha {
+        let _ = fs::remove_file(&tmp);
+        bail!("{}: compressed copy does not round-trip (sha256 {sha} != {expected_sha}); original kept", path.display());
+    }
+    fs::rename(&tmp, &z)?;
+    fs::remove_file(path)?;
+    Ok((size, fs::metadata(&z)?.len()))
+}
+
 fn hash_file(path: &Path) -> Result<(u64, String)> {
+    hash_reader(fs::File::open(path).with_context(|| format!("open {}", path.display()))?)
+}
+
+fn hash_reader(mut f: impl std::io::Read) -> Result<(u64, String)> {
     use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut n = 0u64;
@@ -3220,7 +3327,7 @@ fn index_sb(c: &mut Connection, id: &str, dir: &Path) -> Result<Value> {
     let (mut new_moments, mut dup_moments, mut links) = (0, 0, 0);
     for col in &sb.collections {
         let windows = sb_windows(&col.folders);
-        let time = ms_to_iso(col.created);
+        let time = col.created.and_then(ms_to_iso);
         let title = col.title.clone().unwrap_or_else(|| "(untitled collection)".into());
         match insert_moment(&tx, &format!("sb-collection:{}", col.id), id, "session-buddy", time.as_deref(), "collection", &title, &windows)? {
             Some(mid) => {
@@ -3240,7 +3347,7 @@ fn index_sb(c: &mut Connection, id: &str, dir: &Path) -> Result<Value> {
         let windows = sb_windows(&s.windows);
         let ty = format!("snapshot-{}", s.ty.clone().unwrap_or_default().trim_start_matches("snapshot-"));
         let title = format!("{} windows, {} tabs", windows.len(), windows.iter().map(|w| w.tabs.len()).sum::<usize>());
-        match insert_moment(&tx, &format!("sb-snapshot:{}", id_str(&s.id)), id, "session-buddy", ms_to_iso(s.created).as_deref(), &ty, &title, &windows)? {
+        match insert_moment(&tx, &format!("sb-snapshot:{}", id_str(&s.id)), id, "session-buddy", s.created.or_else(|| s.id.as_i64().filter(|&ms| ms > 1_000_000_000_000)).and_then(ms_to_iso).as_deref(), &ty, &title, &windows)? {
             Some(_) => new_moments += 1,
             None => dup_moments += 1,
         }
@@ -3986,13 +4093,26 @@ fn windows_nodes(windows: &[MWindow], open_label: impl Fn(&MGroup) -> String) ->
             let name = match (&w.name, w.id.as_str()) {
                 (_, "unreferenced") => "Tabs not in a window list".to_string(),
                 (Some(n), _) => format!("{n} (Window {})", i + 1),
-                (None, _) => format!("Window {}", i + 1),
+                (None, _) => unnamed_window_label(&w.tabs).map(|l| format!("{l} (Window {})", i + 1)).unwrap_or(format!("Window {}", i + 1)),
             };
             let mut o = with(node("window", name), "m", json!(format!("{} tabs{}", w.tabs.len(), w.state.as_ref().map(|s| format!(" · {s}")).unwrap_or_default())));
             o.insert("c".into(), Value::Array(children));
             Value::Object(o)
         })
         .collect()
+}
+
+/// What Chrome shows for a window without a name ("Move tab to another window"): the active tab's
+/// title, cut to ~55 characters (Chrome cuts by pixel width), then "and N other tabs".
+fn unnamed_window_label(tabs: &[MTab]) -> Option<String> {
+    let t = tabs.iter().find(|t| t.active).or(tabs.first())?;
+    let title = if t.title.is_empty() { t.url.split('/').nth(2).unwrap_or(&t.url) } else { t.title.as_str() };
+    let short: String = if title.chars().count() > 55 { format!("{}...", title.chars().take(55).collect::<String>().trim_end()) } else { title.to_string() };
+    Some(match tabs.len() - 1 {
+        0 => short,
+        1 => format!("{short} and 1 other tab"),
+        n => format!("{short} and {n} other tabs"),
+    })
 }
 
 fn container(k: &str, n: impl Into<String>, meta: String, children: Vec<Value>) -> Value {
@@ -4409,6 +4529,7 @@ fn source_of(space: &Space, p: &Path) -> String {
 /// nothing that differs is touched. With `mark`, nothing on disk changes: the duplicate groups are
 /// only recorded (file_dups) so the app shows bases and mirrors. Returns the per-source report.
 pub fn gc(space: &Space, mark: bool) -> Result<Value> {
+    let compressed = space.compress_sources(mark)?;
     let c = space.connect()?;
     let was_linked: HashMap<String, bool> =
         c.prepare("SELECT path, linked FROM file_dups")?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? == 1)))?.collect::<rusqlite::Result<_>>()?;
@@ -4471,7 +4592,7 @@ pub fn gc(space: &Space, mark: bool) -> Result<Value> {
     }
     tx.commit()?;
     Ok(json!({"mode": if mark { "mark (nothing changed on disk)" } else { "link" }, "duplicate_files": rows.len(),
-        "linked_now": linked, "bytes_linked_now": bytes, "sources": duplicate_report(&c)?}))
+        "linked_now": linked, "bytes_linked_now": bytes, "compressed": compressed, "sources": duplicate_report(&c)?}))
 }
 
 /// Human-readable gc report: one block per source.
@@ -4484,6 +4605,15 @@ pub fn gc_text(r: &Value) -> String {
         r["linked_now"],
         mb(&r["bytes_linked_now"])
     );
+    let comp: Vec<&Value> = r["compressed"].as_array().into_iter().flatten().collect();
+    if !comp.is_empty() {
+        let sum = |k: &str| comp.iter().filter_map(|x| x[k].as_f64()).sum::<f64>();
+        if comp.iter().all(|x| x["compressed"].is_null()) {
+            s += &format!("would compress {} Session Buddy sources ({:.1} MB) to .zst\n", comp.len(), sum("bytes") / 1e6);
+        } else {
+            s += &format!("compressed {} Session Buddy sources: {:.1} MB -> {:.1} MB (verified by sha256)\n", comp.len(), sum("bytes") / 1e6, sum("compressed") / 1e6);
+        }
+    }
     for x in r["sources"].as_array().into_iter().flatten() {
         let (i, m, f) = (&x["items"], &x["moments"], &x["files"]);
         s += &format!("\n{}\n", x["source"].as_str().unwrap_or(""));
@@ -4597,8 +4727,10 @@ mod tests {
         let space = Space::create(&dir.path().join("sp"), Some("t")).unwrap();
         let file = dir.path().join("backup.json");
         fs::write(&file, SB).unwrap();
-        let (_, added, stats) = space.add_session_buddy(&file).unwrap();
+        let (id, added, stats) = space.add_session_buddy(&file).unwrap();
         assert!(added);
+        let stored = space.root.join("sources").join(&id);
+        assert!(stored.join("backup.json.zst").is_file() && !stored.join("backup.json").exists(), "stored compressed only");
         assert_eq!(stats["new_moments"], 3);
         assert!(!space.add_session_buddy(&file).unwrap().1, "identical file is not added twice");
         let c = space.connect().unwrap();
@@ -4666,6 +4798,16 @@ mod tests {
         assert_eq!(d["mirrors"][0]["base"], ida.as_str(), "{d}");
         assert_eq!(d["mirrors"][0]["copies"], 1);
         assert_eq!(url_detail(&c, &url).unwrap()["rows"][0]["mirrors"][0], idb.as_str());
+    }
+
+    #[test]
+    fn unnamed_window_is_labelled_like_chrome() {
+        let tab = |title: &str, active: bool| MTab { url: "https://shop.example/x".into(), title: title.into(), active, ..Default::default() };
+        assert_eq!(unnamed_window_label(&[tab("a", false), tab("shop.example", true), tab("b", false)]).unwrap(), "shop.example and 2 other tabs");
+        assert_eq!(unnamed_window_label(&[tab("", true)]).unwrap(), "shop.example");
+        let long = "An example of a long article title for the label test";
+        assert_eq!(unnamed_window_label(&[tab(long, true), tab("x", false)]).unwrap(), "An example of a long article title for the label test... and 1 other tab");
+        assert!(unnamed_window_label(&[]).is_none());
     }
 
     #[test]
@@ -5446,7 +5588,7 @@ function dupLine(d){if(!d)return'';const i=d.items,m=d.moments,f=d.files;
  · files: <span class=mir>${f.mirror} mirror (${(f.mirror_bytes/1e6).toFixed(1)} MB, ${f.mirror_linked} linked)</span>${f.base_with_mirrors?` · base for ${f.base_with_mirrors}`:''}</div>`}
 async function sourcesView(){const r=await api('/api/sources');$('#chips').innerHTML=`<span class=m>${r.stats?r.stats.moments+' moments · '+r.stats.items+' items':''}</span>`;
  const dups=Object.fromEntries((r.dups||[]).map(d=>[d.source,d]));
- $('#list').innerHTML=r.sources.map(s=>`<div class=row data-id="${esc(s.id)}"><div class=t><span class=k>${esc(s.kind)}</span>${esc(s.label)}</div><div class=m>${day(s.imported_at)} · ${esc(JSON.stringify(s.stats))}</div>${dupLine(dups[s.id])}<div class=u>${esc(s.origin)}${s.sha256?' · sha256 '+s.sha256.slice(0,16)+'…':''}</div></div>`).join('')||'<div class=empty>No sources yet.</div>';
+ $('#list').innerHTML=r.sources.map(s=>`<div class=row data-id="${esc(s.id)}"><div class=t><span class=k>${esc(s.kind)}</span>${esc(s.label)}</div><div class=m>${day(s.imported_at)} · ${esc(JSON.stringify(s.stats))}</div>${dupLine(dups[s.id])}<div class=u>kept in the space at <b>sources/${esc(s.id)}/</b>${s.sha256?' · sha256 '+s.sha256.slice(0,16)+'…':''}</div><div class=m>imported from ${esc(s.origin)} (the original is no longer needed once <code>space verify</code> says SAFE TO DELETE)</div></div>`).join('')||'<div class=empty>No sources yet.</div>';
  $('#detail').innerHTML='<div class=empty>Sources are kept verbatim under sources/; the index is rebuilt from them with <code>ownurls space reindex</code>. Identical records are stored once: the first source holding one is its <b>base</b>, every other source holding it is a <b>mirror</b>. <code>ownurls space gc --mark</code> records identical files; <code>space gc</code> also hard-links them. Select a source to see its mirrors.</div>';
  $('#list').querySelectorAll('.row').forEach(el=>el.onclick=()=>{sel(el);sourceDetail(el.dataset.id)})}
 async function sourceDetail(id){const d=await api('/api/source',{id});
