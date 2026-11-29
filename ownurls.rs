@@ -205,8 +205,47 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+/// Git Bash / MSYS spell `E:\x` as `/e/x`; Windows can't open that, and the shell doesn't always
+/// convert it (for example when ownurls is started through rbang). Accept it on Windows, also in
+/// `--opt=/e/x`.
+fn msys_path(arg: String) -> String {
+    if !cfg!(windows) {
+        return arg;
+    }
+    let convert = |p: &str| -> Option<String> {
+        let b = p.as_bytes();
+        (b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/'))
+            .then(|| format!("{}:/{}", (b[1] as char).to_ascii_uppercase(), p.get(3..).unwrap_or("")))
+    };
+    if let Some(c) = convert(&arg) {
+        return c;
+    }
+    if let Some((opt, val)) = arg.split_once('=') {
+        if opt.starts_with("--") {
+            if let Some(c) = convert(val) {
+                return format!("{opt}={c}");
+            }
+        }
+    }
+    arg
+}
+
+#[cfg(all(test, windows))]
+mod msys_tests {
+    #[test]
+    fn converts_git_bash_paths_only() {
+        let m = |s: &str| super::msys_path(s.to_string());
+        assert_eq!(m("/e/home/me/ownurls-space"), "E:/home/me/ownurls-space");
+        assert_eq!(m("/d"), "D:/");
+        assert_eq!(m("--space=/e/x"), "--space=E:/x");
+        assert_eq!(m("/etc/x"), "/etc/x", "not a drive letter");
+        assert_eq!(m("serve"), "serve");
+        assert_eq!(m("E:/x"), "E:/x");
+    }
+}
+
 fn main() {
-    if let Err(e) = run(Cli::parse()) {
+    if let Err(e) = run(Cli::parse_from(std::env::args().map(msys_path))) {
         eprintln!("ownurls: {e:#}");
         std::process::exit(1);
     }
