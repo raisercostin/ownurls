@@ -109,7 +109,7 @@ fn run(cli: Cli) -> Result<()> {
     };
     match command {
         Command::ImportSessionBuddy { space, files } => {
-            let sp = space::Space::open(space)?;
+            let sp = space::Space::open_synced(space)?;
             default_space::remember(space);
             sp.add_session_buddies(files, |_, id, added, stats| println!("{} {id} {stats}", if added { "added  " } else { "skipped (identical copy already in space)" }))?;
             println!("{:?}", sp.stats()?);
@@ -120,10 +120,10 @@ fn run(cli: Cli) -> Result<()> {
                 default_space::remember(dir);
                 println!("created space {}", dir.display());
             }
-            SpaceCommand::Stats { dir } => println!("{:?}", space::Space::open(dir)?.stats()?),
+            SpaceCommand::Stats { dir } => println!("{:?}", space::Space::open_synced(dir)?.stats()?),
             SpaceCommand::Reindex { dir } => println!("{:?}", space::Space::open(dir)?.reindex()?),
             SpaceCommand::Gc { dir, mark, json } => {
-                let r = space::gc(&space::Space::open(dir)?, *mark)?;
+                let r = space::gc(&space::Space::open_synced(dir)?, *mark)?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&r)?);
                 } else {
@@ -131,7 +131,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
             SpaceCommand::Verify { dir, files } => {
-                let sp = space::Space::open(dir)?;
+                let sp = space::Space::open_synced(dir)?;
                 let mut all_safe = true;
                 for f in files {
                     let v = sp.verify_session_buddy(f)?;
@@ -162,7 +162,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("wrote {}; load it in chrome://extensions (Developer mode -> Load unpacked) in each profile", dir.display());
         }
         Command::Import { out, profiles, space } => {
-            let sp = space.as_ref().map(|s| space::Space::open(s)).transpose()?;
+            let sp = space.as_ref().map(|s| space::Space::open_synced(s)).transpose()?;
             space.as_deref().map(default_space::remember);
             let opts = importer::ImportOptions {
                 user_data: user_data(&cli)?,
@@ -3006,6 +3006,39 @@ pub struct Stats {
     pub sources: i64,
 }
 
+/// Where a rebuild of the index is: steps are the sources, then the url summary.
+pub struct Progress {
+    pub done: usize,
+    pub total: usize,
+    pub current: String,
+    pub started: std::time::Instant,
+}
+
+impl Progress {
+    pub fn finished(&self) -> bool {
+        self.done >= self.total
+    }
+
+    /// "indexing 5/43 chrome/...; 1m10s so far, about 4m left". The estimate is the average time
+    /// per step so far times the steps left, so it starts rough and improves with each source.
+    pub fn line(&self) -> String {
+        let elapsed = self.started.elapsed().as_secs();
+        if self.finished() {
+            return format!("index rebuilt: {} steps in {}", self.total, fmt_secs(elapsed));
+        }
+        let left = if self.done == 0 {
+            "estimating the time left after the first source".to_string()
+        } else {
+            format!("about {} left", fmt_secs(elapsed * (self.total - self.done) as u64 / self.done as u64))
+        };
+        format!("rebuilding the index {}/{}: {}; {} so far, {left}", self.done + 1, self.total, self.current, fmt_secs(elapsed))
+    }
+}
+
+fn fmt_secs(s: u64) -> String {
+    if s < 60 { format!("{s}s") } else { format!("{}m{:02}s", s / 60, s % 60) }
+}
+
 struct ItemRow<'a> {
     kind: &'a str,
     url: &'a str,
@@ -3342,31 +3375,92 @@ impl Space {
         Ok(stats)
     }
 
-    /// Drop the index and rebuild it from `sources/`.
-    pub fn reindex(&self) -> Result<Stats> {
-        let _ = fs::remove_file(self.index_path());
-        let _ = fs::remove_file(self.cache_dir().join("index.sqlite-wal"));
-        let _ = fs::remove_file(self.cache_dir().join("index.sqlite-shm"));
-        let mut c = self.connect()?;
+    /// The sources in data/, in indexing order: Chrome imports by stamp, then Session Buddy backups
+    /// in import order, so the first source to bring a record stays its base after a reindex.
+    fn source_dirs(&self) -> Vec<(String, PathBuf)> {
         let dirs = |root: PathBuf| -> Vec<PathBuf> {
-            let mut v: Vec<PathBuf> = fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            let mut v: Vec<PathBuf> = fs::read_dir(root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+                .collect();
             v.sort();
             v
         };
-        for d in dirs(self.chrome_root()) {
-            eprintln!("ownurls: indexing {}", d.display());
-            index_chrome(&mut c, &format!("chrome/{}", d.file_name().unwrap().to_string_lossy()), &d)?;
-        }
-        // In import order, so the first source to bring a record stays its base after a reindex.
-        let mut sb = dirs(self.sb_root());
+        let id = |kind: &str, d: &Path| format!("{kind}/{}", d.file_name().unwrap().to_string_lossy());
+        let mut out: Vec<(String, PathBuf)> = dirs(self.chrome_root()).into_iter().map(|d| (id("chrome", &d), d)).collect();
+        let mut sb: Vec<PathBuf> = dirs(self.sb_root()).into_iter().filter(|d| d.join("source.json").is_file()).collect();
         sb.sort_by_cached_key(|d| (read_json(&d.join("source.json")).and_then(|m| m["imported_at"].as_str().map(str::to_string)).unwrap_or_default(), d.clone()));
-        for d in sb {
-            if d.join("source.json").is_file() {
-                eprintln!("ownurls: indexing {}", d.display());
-                index_sb(&mut c, &format!("session-buddy/{}", d.file_name().unwrap().to_string_lossy()), &d)?;
+        out.extend(sb.into_iter().map(|d| (id("session-buddy", &d), d)));
+        out
+    }
+
+    /// Why the index must be rebuilt, or None when it holds exactly the sources in data/.
+    /// The index is derived, so a missing, stale or foreign cache must never hide data.
+    pub fn index_out_of_date(&self) -> Result<Option<String>> {
+        let on_disk: std::collections::BTreeSet<String> = self.source_dirs().into_iter().map(|(id, _)| id).collect();
+        if !self.index_path().is_file() {
+            return Ok((!on_disk.is_empty()).then(|| format!("no index at {}", self.index_path().display())));
+        }
+        let c = self.connect()?;
+        let indexed: std::collections::BTreeSet<String> = c.prepare("SELECT id FROM sources")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        if indexed == on_disk {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "the index holds {} of the {} sources in data/ ({} missing, {} no longer in data/)",
+            indexed.intersection(&on_disk).count(),
+            on_disk.len(),
+            on_disk.difference(&indexed).count(),
+            indexed.difference(&on_disk).count()
+        )))
+    }
+
+    /// Open for a command line run: rebuild the index first when it doesn't match data/.
+    pub fn open_synced(root: &Path) -> Result<Space> {
+        let s = Space::open(root)?;
+        if let Some(why) = s.index_out_of_date()? {
+            eprintln!("ownurls: rebuilding the index from data/: {why}");
+            let stats = s.reindex_with(|p| eprintln!("ownurls: {}", p.line()))?;
+            eprintln!("ownurls: index ready: {stats:?}");
+        }
+        Ok(s)
+    }
+
+    /// Drop the index and rebuild it from `sources/`.
+    pub fn reindex(&self) -> Result<Stats> {
+        self.reindex_with(|p| eprintln!("ownurls: {}", p.line()))
+    }
+
+    /// Rebuild the index from data/, reporting each step (one per source, then the url summary).
+    pub fn reindex_with(&self, mut progress: impl FnMut(&Progress)) -> Result<Stats> {
+        for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+            let f = self.cache_dir().join(name);
+            if f.exists() {
+                fs::remove_file(&f).with_context(|| format!("remove {} to rebuild it (is another ownurls serve running? stop it first)", f.display()))?;
             }
         }
+        let mut c = self.connect()?;
+        let sources = self.source_dirs();
+        let mut p = Progress { done: 0, total: sources.len() + 1, current: String::new(), started: std::time::Instant::now() };
+        for (id, d) in &sources {
+            p.current = id.clone();
+            progress(&p);
+            if id.starts_with("chrome/") {
+                index_chrome(&mut c, id, d)?;
+            } else {
+                index_sb(&mut c, id, d)?;
+            }
+            p.done += 1;
+        }
+        p.current = "summary of urls (first/last seen)".into();
+        progress(&p);
         rebuild_seen(&mut c)?;
+        p.done += 1;
+        p.current.clear();
+        progress(&p);
         self.stats()
     }
 
@@ -4931,9 +5025,20 @@ mod tests {
         let v = space.verify_session_buddy(&file).unwrap();
         assert_eq!(v["safe_to_delete"], true, "{v}");
         // Reindex from sources reproduces the same counts.
+        drop(c);
         let before = space.stats().unwrap();
         let after = space.reindex().unwrap();
         assert_eq!((before.moments, before.items), (after.moments, after.items));
+        // A deleted cache is noticed and rebuilt, not replaced by an empty index.
+        assert_eq!(space.index_out_of_date().unwrap(), None);
+        fs::rename(space.cache_dir(), dir.path().join("sp").join("cache2")).unwrap();
+        assert!(space.index_out_of_date().unwrap().unwrap().starts_with("no index"));
+        let reopened = Space::open_synced(&dir.path().join("sp")).unwrap();
+        let rebuilt = reopened.stats().unwrap();
+        assert_eq!((rebuilt.moments, rebuilt.items, rebuilt.sources), (after.moments, after.items, after.sources));
+        // An index that lacks a source in data/ (here: an emptied one) is out of date too.
+        reopened.connect().unwrap().execute("DELETE FROM sources", []).unwrap();
+        assert!(reopened.index_out_of_date().unwrap().unwrap().contains("1 missing"));
         // A file whose content is not in the space is not safe.
         let other = dir.path().join("other.json");
         fs::write(&other, SB.replace("Bee", "Wasp")).unwrap();
@@ -5403,6 +5508,14 @@ fn handle(space_root: &std::path::Path, mut stream: TcpStream) -> Result<()> {
     let q = parse_query(query);
     let get = |k: &str| q.get(k).cloned().unwrap_or_default();
     let num = |k: &str, d: i64| q.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let rebuilding = REBUILD.lock().unwrap().clone();
+    if let Some(status) = rebuilding {
+        return Ok(if path == "/" {
+            respond(&mut stream, "200 OK", "text/html; charset=utf-8", rebuild_page(&status).as_bytes())?
+        } else {
+            respond(&mut stream, "503 Service Unavailable", "application/json", json!({"rebuilding": status}).to_string().as_bytes())?
+        });
+    }
     if path == "/" {
         return Ok(respond(&mut stream, "200 OK", "text/html; charset=utf-8", PAGE.as_bytes())?);
     }
@@ -5639,6 +5752,21 @@ pub fn open_in_browser(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
+/// Some(progress) while the index is being rebuilt; requests then get a progress page or 503.
+static REBUILD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn rebuild_page(status: &str) -> String {
+    let esc = status.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let refresh = if status.starts_with("FAILED") { "" } else { r#"<meta http-equiv="refresh" content="2">"# };
+    format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8">{refresh}<title>ownurls</title>
+<style>body{{font:15px/1.5 system-ui,sans-serif;max-width:46rem;margin:12vh auto;padding:0 16px;color:#1f2328;background:#fbfaf8}}
+@media (prefers-color-scheme:dark){{body{{color:#e6e6e3;background:#16181b}}}}code{{font-size:13px}}</style></head>
+<body><h1>ownurls is rebuilding its index</h1><p>The index is derived from the sources in <code>data/</code>; nothing there is changed.
+This page reloads by itself and shows your data when the rebuild is done.</p><p><code>{esc}</code></p></body></html>"#
+    )
+}
+
 pub fn serve(space_root: &std::path::Path, opts: &ServeOptions) -> Result<()> {
     let port = opts.port;
     Space::open(space_root)?;
@@ -5660,9 +5788,42 @@ pub fn serve(space_root: &std::path::Path, opts: &ServeOptions) -> Result<()> {
     if opts.tray {
         crate::tray::spawn(url.clone(), space_root.display().to_string().replace('\\', "/"));
     }
-    // Build (or load) the tree now, not on the first browser request.
+    // A missing or stale index (the cache is derived) is rebuilt from data/ in the background; until
+    // it is ready the page shows the progress and the API answers 503.
+    let why = Space::open(space_root)?.index_out_of_date()?;
+    if let Some(why) = &why {
+        eprintln!("ownurls: rebuilding the index from data/: {why}");
+        eprintln!("ownurls: {url} shows the progress and the data once the rebuild is done");
+        *REBUILD.lock().unwrap() = Some(format!("starting: {why}"));
+    }
+    // Then build (or load) the tree now, not on the first browser request.
     let root = space_root.to_path_buf();
+    let tray_on = opts.tray;
     std::thread::spawn(move || {
+        if why.is_some() {
+            let r = Space::open(&root).and_then(|s| {
+                s.reindex_with(|p| {
+                    eprintln!("ownurls: {}", p.line());
+                    *REBUILD.lock().unwrap() = Some(p.line());
+                })
+            });
+            match r {
+                Ok(stats) => {
+                    eprintln!("ownurls: index ready: {stats:?}; the data is at http://127.0.0.1:{port}/");
+                    #[cfg(windows)]
+                    if tray_on {
+                        crate::tray::balloon("ownurls index ready", &format!("{} sources, {} moments: http://127.0.0.1:{port}/", stats.sources, stats.moments));
+                    }
+                    *REBUILD.lock().unwrap() = None;
+                }
+                Err(e) => {
+                    eprintln!("ownurls: rebuilding the index failed: {e:#}");
+                    *REBUILD.lock().unwrap() = Some(format!("FAILED: {e:#}. Fix it and restart ownurls, or run `ownurls space reindex`."));
+                    return;
+                }
+            }
+        }
+        let _ = tray_on;
         let t = std::time::Instant::now();
         let r = Space::open(&root).and_then(|s| {
             let c = s.connect()?;
@@ -6053,6 +6214,23 @@ mod tray {
         if unsafe { Shell_NotifyIconW(op, &d) } == 0 && op == NIM_ADD {
             eprintln!("ownurls: Windows refused the tray icon (Shell_NotifyIconW failed)");
         }
+    }
+
+    /// A later balloon on the existing icon (e.g. "index ready").
+    pub fn balloon(title: &str, text: &str) {
+        let h = HWND.load(Ordering::SeqCst);
+        if h == 0 {
+            return;
+        }
+        let mut d: NotifyIconDataW = unsafe { std::mem::zeroed() };
+        d.size = size_of::<NotifyIconDataW>() as u32;
+        d.hwnd = h as Handle;
+        d.id = 1;
+        d.flags = NIF_INFO;
+        fill(&mut d.info_title, title);
+        fill(&mut d.info, text);
+        d.info_flags = NIIF_INFO;
+        unsafe { Shell_NotifyIconW(1, &d) }; // NIM_MODIFY
     }
 
     fn remove_icon() {

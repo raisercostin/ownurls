@@ -64,6 +64,11 @@ message box.
 <space>/cache/     index.sqlite, tree.json derived: never backed up, `space reindex` rebuilds it
 ```
 
+When `cache/` is missing, or the index doesn't hold exactly the sources in `data/`, ownurls rebuilds
+it from `data/` by itself. Commands rebuild first; `serve` listens at once, logs each source with the
+time so far and an estimate of the time left, shows that progress at the URL (the API answers 503),
+and logs "index ready" (plus a tray balloon) when the data is there. About 5 minutes for 43 sources.
+
 `data/` only grows: imports add new folders, and only `space gc` rewrites files (hard links,
 compression). Copy it at any time except while gc runs. The server and imports can keep running.
 
