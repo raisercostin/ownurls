@@ -96,6 +96,13 @@ enum SpaceCommand {
     },
     /// Check whether original Session Buddy files are fully held by the space (safe to delete).
     Verify { dir: PathBuf, files: Vec<PathBuf> },
+    /// Restore a Chrome import's original files (manifest.json + raw/) from the blob store, byte-identical.
+    Extract {
+        dir: PathBuf,
+        /// The import, e.g. 2026-11-30T12-24-45 or chrome/2026-11-30T12-24-45.
+        source: String,
+        out: PathBuf,
+    },
 }
 
 fn user_data(cli: &Cli) -> Result<PathBuf> {
@@ -129,6 +136,12 @@ fn run(cli: Cli) -> Result<()> {
                 } else {
                     print!("{}", space::gc_text(&r));
                 }
+            }
+            SpaceCommand::Extract { dir, source, out } => {
+                let sp = space::Space::open(dir)?;
+                let name = source.trim_start_matches("chrome/");
+                let n = sp.extract_chrome(&sp.chrome_root().join(name), out)?;
+                println!("restored {n} raw files of chrome/{name} into {} (sizes and sha256 checked)", out.display());
             }
             SpaceCommand::Verify { dir, files } => {
                 let sp = space::Space::open_synced(dir)?;
@@ -169,6 +182,7 @@ fn run(cli: Cli) -> Result<()> {
                 out_root: sp.as_ref().map(|s| s.chrome_root()).unwrap_or(out.clone()),
                 only_profiles: profiles.clone(),
                 keep_page_state: true,
+                decoded_root: sp.as_ref().map(|s| s.decoded_root()),
             };
             let snap = importer::run(&opts)?;
             let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(snap.join("manifest.json"))?)?;
@@ -2595,6 +2609,8 @@ pub struct ImportOptions {
     pub out_root: PathBuf,
     pub only_profiles: Vec<String>,
     pub keep_page_state: bool,
+    /// Where decoded JSON goes (`<root>/<stamp>/profiles/`); None keeps it next to raw/ in the snapshot.
+    pub decoded_root: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -2666,10 +2682,11 @@ pub fn run(opts: &ImportOptions) -> Result<PathBuf> {
         profile_list.retain(|p| opts.only_profiles.iter().any(|o| o == &p.dir || Some(o) == p.name.as_ref()));
     }
 
+    let decoded = opts.decoded_root.as_ref().map(|d| d.join(&stamp)).unwrap_or_else(|| snap.clone());
     let mut reports = Vec::new();
     for p in profile_list {
         eprintln!("ownurls: importing profile {} ({})", p.dir, p.name.as_deref().unwrap_or("?"));
-        let report = import_profile(opts, &snap, &raw, p);
+        let report = import_profile(opts, &raw, &decoded, p);
         reports.push(report);
     }
 
@@ -2684,18 +2701,19 @@ pub fn run(opts: &ImportOptions) -> Result<PathBuf> {
         profiles: reports,
     };
     write_json(&snap.join("manifest.json"), &manifest)?;
+    if decoded != snap {
+        write_json(&decoded.join("manifest.json"), &manifest)?;
+        fs::write(decoded.join(".complete"), b"")?;
+    }
     Ok(snap)
 }
 
-fn import_profile(opts: &ImportOptions, snap: &Path, raw: &Path, profile: Profile) -> ProfileReport {
+fn import_profile(opts: &ImportOptions, raw: &Path, decoded: &Path, profile: Profile) -> ProfileReport {
     let mut r = ProfileReport { profile, files: Vec::new(), summary: Default::default(), warnings: Vec::new(), errors: Vec::new() };
     let dir = r.profile.dir.clone();
-    let out = snap.join("profiles").join(&dir);
-    let _ = fs::create_dir_all(&out);
     if !r.profile.exists_on_disk {
         r.warnings.push("profile listed in Local State but directory is missing".into());
     }
-    write_json(&out.join("profile.json"), &r.profile).unwrap_or_else(|e| r.errors.push(format!("profile.json: {e:#}")));
 
     // 1. Raw archive first: everything below decodes from these copies.
     for item in archive::PROFILE_ITEMS {
@@ -2719,29 +2737,50 @@ fn import_profile(opts: &ImportOptions, snap: &Path, raw: &Path, profile: Profil
             r.files.push(f);
         }
     }
-    let copied = |r: &ProfileReport, prefix: &str| -> Vec<String> {
-        r.files.iter().filter(|f| f.status == Status::Copied && f.path.starts_with(prefix)).map(|f| f.path.clone()).collect()
-    };
+    let copied: Vec<String> = r.files.iter().filter(|f| f.status == Status::Copied).map(|f| f.path.clone()).collect();
+    let profile_json = serde_json::to_value(&r.profile).unwrap_or(Value::Null);
+    let d = decode_profile(raw, decoded, &dir, &profile_json, &copied, opts.keep_page_state);
+    r.summary = d.summary;
+    r.errors.extend(d.errors);
+    r
+}
+
+pub struct Decoded {
+    pub summary: serde_json::Map<String, Value>,
+    pub errors: Vec<String>,
+}
+
+/// Decode one profile's archived raw files into `<decoded>/profiles/<dir>/`. Reads only `raw` (a
+/// directory laid out like the Chrome user-data dir) and the list of files that were copied, so it
+/// runs the same at import time and later from the blob store (the decoded JSON is derived).
+pub fn decode_profile(raw: &Path, decoded: &Path, dir: &str, profile: &Value, copied_files: &[String], keep_page_state: bool) -> Decoded {
+    let mut summary = serde_json::Map::new();
+    let mut errors: Vec<String> = Vec::new();
+    let out = decoded.join("profiles").join(dir);
+    let _ = fs::create_dir_all(&out);
+    write_json(&out.join("profile.json"), profile).unwrap_or_else(|e| errors.push(format!("profile.json: {e:#}")));
+    let copied = |prefix: &str| -> Vec<String> { copied_files.iter().filter(|p| p.starts_with(prefix)).cloned().collect() };
+
 
     // 2. Sessions (open windows, groups, tabs, navigation history).
-    let mut session_files = copied(&r, &format!("{dir}/Sessions/Session_"));
+    let mut session_files = copied(&format!("{dir}/Sessions/Session_"));
     session_files.sort_by_key(|p| file_stamp(p));
     let mut latest_session: Option<session::SessionSnapshot> = None;
     let mut session_summaries = Vec::new();
     for rel in &session_files {
         let name = rel.rsplit('/').next().unwrap();
-        match fs::read(raw.join(rel)).map_err(anyhow::Error::from).and_then(|b| session::decode(rel, &b, opts.keep_page_state)) {
+        match fs::read(raw.join(rel)).map_err(anyhow::Error::from).and_then(|b| session::decode(rel, &b, keep_page_state)) {
             Ok(s) => {
                 session_summaries.push(json!({"file": rel, "counts": &s.counts, "unknown_commands": s.unknown_commands.len(), "decode_errors": s.decode_errors.len()}));
                 if let Err(e) = write_json(&out.join("sessions").join(format!("{name}.json")), &s) {
-                    r.errors.push(format!("{rel}: {e:#}"));
+                    errors.push(format!("{rel}: {e:#}"));
                 }
                 latest_session = Some(s);
             }
-            Err(e) => r.errors.push(format!("{rel}: {e:#}")),
+            Err(e) => errors.push(format!("{rel}: {e:#}")),
         }
     }
-    r.summary.insert("sessions".into(), Value::Array(session_summaries));
+    summary.insert("sessions".into(), Value::Array(session_summaries));
     if let Some(s) = &latest_session {
         let rows = s.windows.iter().flat_map(|w| {
             w.tabs.iter().map(move |t| {
@@ -2762,61 +2801,61 @@ fn import_profile(opts: &ImportOptions, snap: &Path, raw: &Path, profile: Profil
         });
         match write_jsonl(&out.join("open_tabs.jsonl"), rows) {
             Ok(n) => {
-                r.summary.insert("open_tabs_from".into(), json!(s.source_file));
-                r.summary.insert("open_tabs".into(), json!(n));
+                summary.insert("open_tabs_from".into(), json!(s.source_file));
+                summary.insert("open_tabs".into(), json!(n));
             }
-            Err(e) => r.errors.push(format!("open_tabs.jsonl: {e:#}")),
+            Err(e) => errors.push(format!("open_tabs.jsonl: {e:#}")),
         }
     }
 
     // 3. Recently closed (Tabs_*).
-    let mut tab_files = copied(&r, &format!("{dir}/Sessions/Tabs_"));
+    let mut tab_files = copied(&format!("{dir}/Sessions/Tabs_"));
     tab_files.sort_by_key(|p| file_stamp(p));
     let mut closed_summaries = Vec::new();
     for rel in &tab_files {
         let name = rel.rsplit('/').next().unwrap();
-        match fs::read(raw.join(rel)).map_err(anyhow::Error::from).and_then(|b| tab_restore::decode(rel, &b, opts.keep_page_state)) {
+        match fs::read(raw.join(rel)).map_err(anyhow::Error::from).and_then(|b| tab_restore::decode(rel, &b, keep_page_state)) {
             Ok(t) => {
                 closed_summaries.push(json!({"file": rel, "entries": t.entries.len(), "unknown_commands": t.unknown_commands.len(), "decode_errors": t.decode_errors.len()}));
                 if let Err(e) = write_json(&out.join("recently_closed").join(format!("{name}.json")), &t) {
-                    r.errors.push(format!("{rel}: {e:#}"));
+                    errors.push(format!("{rel}: {e:#}"));
                 }
             }
-            Err(e) => r.errors.push(format!("{rel}: {e:#}")),
+            Err(e) => errors.push(format!("{rel}: {e:#}")),
         }
     }
-    r.summary.insert("recently_closed".into(), Value::Array(closed_summaries));
+    summary.insert("recently_closed".into(), Value::Array(closed_summaries));
 
     // 4. Bookmarks.
     let bm = format!("{dir}/Bookmarks");
-    if copied(&r, &bm).iter().any(|p| p == &bm) {
+    if copied(&bm).iter().any(|p| p == &bm) {
         match fs::read(raw.join(&bm)).map_err(anyhow::Error::from).and_then(|b| bookmarks::parse(&b)) {
             Ok(b) => {
                 let res = write_json(&out.join("bookmarks.json"), &b.tree).and_then(|_| write_jsonl(&out.join("bookmarks_flat.jsonl"), &b.flat));
                 match res {
                     Ok(n) => {
-                        r.summary.insert("bookmarks".into(), json!({"urls": n, "folders": b.folders}));
+                        summary.insert("bookmarks".into(), json!({"urls": n, "folders": b.folders}));
                     }
-                    Err(e) => r.errors.push(format!("bookmarks: {e:#}")),
+                    Err(e) => errors.push(format!("bookmarks: {e:#}")),
                 }
             }
-            Err(e) => r.errors.push(format!("bookmarks: {e:#}")),
+            Err(e) => errors.push(format!("bookmarks: {e:#}")),
         }
     }
 
     // 5. Saved / closed tab groups.
     let ldb = format!("{dir}/Sync Data/LevelDB");
-    if !copied(&r, &ldb).is_empty() {
+    if !copied(&ldb).is_empty() {
         let scratch = std::env::temp_dir().join(format!("ownurls-ldb-{}-{}", std::process::id(), dir.replace(' ', "_")));
         let _ = fs::remove_dir_all(&scratch);
         match saved_groups::read_leveldb(&raw.join(&ldb), &scratch) {
             Ok(entries) => {
                 let sg = saved_groups::extract(&entries);
-                r.summary.insert(
+                summary.insert(
                     "saved_tab_groups".into(),
                     json!({"groups": sg.groups.len(), "tabs": sg.groups.iter().map(|g| g.tabs.len()).sum::<usize>(), "orphan_tabs": sg.orphan_tabs.len()}),
                 );
-                write_json(&out.join("saved_tab_groups.json"), &sg).unwrap_or_else(|e| r.errors.push(format!("saved_tab_groups: {e:#}")));
+                write_json(&out.join("saved_tab_groups.json"), &sg).unwrap_or_else(|e| errors.push(format!("saved_tab_groups: {e:#}")));
                 // Other URL-bearing sync types (other devices' tabs, reading list, sent tabs), decoded schema-less.
                 let other = entries
                     .iter()
@@ -2824,12 +2863,12 @@ fn import_profile(opts: &ImportOptions, snap: &Path, raw: &Path, profile: Profil
                     .map(|(k, v)| json!({"key": k, "decoded": crate::protobuf::decode_to_json(v)}));
                 match write_jsonl(&out.join("sync_url_entries.jsonl"), other) {
                     Ok(n) => {
-                        r.summary.insert("sync_url_entries".into(), json!(n));
+                        summary.insert("sync_url_entries".into(), json!(n));
                     }
-                    Err(e) => r.errors.push(format!("sync_url_entries: {e:#}")),
+                    Err(e) => errors.push(format!("sync_url_entries: {e:#}")),
                 }
             }
-            Err(e) => r.errors.push(format!("{ldb}: {e:#}")),
+            Err(e) => errors.push(format!("{ldb}: {e:#}")),
         }
         let _ = fs::remove_dir_all(&scratch);
     }
@@ -2838,7 +2877,7 @@ fn import_profile(opts: &ImportOptions, snap: &Path, raw: &Path, profile: Profil
     //    History: urls, visits, searches typed, downloads, segments, journeys/clusters, annotations...
     for (file, prefix, skip) in [("History", "history", &[][..]), ("Shortcuts", "shortcuts", &[][..]), ("Top Sites", "topsites", &[][..]), ("Favicons", "favicons", &["favicon_bitmaps"][..])] {
         let rel = format!("{dir}/{file}");
-        if !copied(&r, &rel).iter().any(|p| p == &rel) {
+        if !copied(&rel).iter().any(|p| p == &rel) {
             continue;
         }
         let res = (|| -> Result<Value> {
@@ -2856,12 +2895,12 @@ fn import_profile(opts: &ImportOptions, snap: &Path, raw: &Path, profile: Profil
         })();
         match res {
             Ok(v) => {
-                r.summary.insert(prefix.into(), v);
+                summary.insert(prefix.into(), v);
             }
-            Err(e) => r.errors.push(format!("{prefix}: {e:#}")),
+            Err(e) => errors.push(format!("{prefix}: {e:#}")),
         }
     }
-    r
+    Decoded { summary, errors }
 }
 }
 
@@ -2898,7 +2937,9 @@ pub mod space {
 //!
 //! ```text
 //! <space>/data/space.json                                (XDG "data": back this up)
-//! <space>/data/sources/chrome/<stamp>/                   one Chrome import (raw files + decoded JSON)
+//! <space>/data/blobs/<ab>/<sha256>.zst                   every distinct raw Chrome file once (zstd)
+//! <space>/data/sources/chrome/<stamp>/                   one Chrome import: manifest.json + files.json
+//! <space>/cache/decoded/chrome/<stamp>/                  decoded JSON (newest import; regenerated)
 //! <space>/data/sources/session-buddy/<sha12>-<name>/     one Session Buddy backup (verbatim, .zst)
 //! <space>/cache/index.sqlite                             (XDG "cache") derived; `space reindex` rebuilds it
 //! <space>/cache/tree.json                                derived view of the index
@@ -3370,8 +3411,11 @@ impl Space {
     pub fn add_chrome(&self, snapshot: &Path) -> Result<Value> {
         let id = format!("chrome/{}", snapshot.file_name().unwrap().to_string_lossy());
         let mut c = self.connect()?;
-        let stats = index_chrome(&mut c, &id, snapshot)?;
+        let mut stats = index_chrome(&mut c, &id, &self.decoded(snapshot)?)?;
         rebuild_seen(&mut c)?;
+        // Raw files into the blob store: only content not stored by an earlier import adds bytes.
+        stats["packed"] = self.pack_chrome(snapshot)?;
+        self.prune_decoded();
         Ok(stats)
     }
 
@@ -3449,7 +3493,7 @@ impl Space {
             p.current = id.clone();
             progress(&p);
             if id.starts_with("chrome/") {
-                index_chrome(&mut c, id, d)?;
+                index_chrome(&mut c, id, &self.decoded(d)?)?;
             } else {
                 index_sb(&mut c, id, d)?;
             }
@@ -3461,6 +3505,7 @@ impl Space {
         p.done += 1;
         p.current.clear();
         progress(&p);
+        self.prune_decoded();
         self.stats()
     }
 
@@ -3550,20 +3595,8 @@ pub fn open_archived(path: &Path) -> Result<Box<dyn std::io::Read>> {
 pub fn compress_archived(path: &Path, expected_sha: &str) -> Result<(u64, u64)> {
     let z = zst_path(path);
     let tmp = PathBuf::from(format!("{}.tmp", z.display()));
-    {
-        let mut src = std::io::BufReader::with_capacity(1 << 20, fs::File::open(path)?);
-        let mut enc = zstd::stream::write::Encoder::new(std::io::BufWriter::new(fs::File::create(&tmp)?), 19)?;
-        enc.multithread(std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4))?;
-        enc.long_distance_matching(true)?;
-        enc.window_log(27)?;
-        enc.include_checksum(true)?;
-        std::io::copy(&mut src, &mut enc)?;
-        use std::io::Write;
-        enc.finish()?.flush()?;
-    }
-    let mut d = zstd::stream::read::Decoder::new(fs::File::open(&tmp)?)?;
-    d.window_log_max(31)?;
-    let (size, sha) = hash_reader(d)?;
+    zstd_compress(path, &tmp)?;
+    let (size, sha) = hash_reader(zstd_reader(&tmp)?)?;
     if sha != expected_sha {
         let _ = fs::remove_file(&tmp);
         bail!("{}: compressed copy does not round-trip (sha256 {sha} != {expected_sha}); original kept", path.display());
@@ -3571,6 +3604,26 @@ pub fn compress_archived(path: &Path, expected_sha: &str) -> Result<(u64, u64)> 
     fs::rename(&tmp, &z)?;
     fs::remove_file(path)?;
     Ok((size, fs::metadata(&z)?.len()))
+}
+
+/// zstd level 19, all cores, long-distance matching, with a checksum: the archive format of a space.
+fn zstd_compress(src: &Path, dst: &Path) -> Result<()> {
+    use std::io::Write;
+    let mut input = std::io::BufReader::with_capacity(1 << 20, fs::File::open(src).with_context(|| format!("open {}", src.display()))?);
+    let mut enc = zstd::stream::write::Encoder::new(std::io::BufWriter::new(fs::File::create(dst)?), 19)?;
+    enc.multithread(std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4))?;
+    enc.long_distance_matching(true)?;
+    enc.window_log(27)?;
+    enc.include_checksum(true)?;
+    std::io::copy(&mut input, &mut enc)?;
+    enc.finish()?.flush()?;
+    Ok(())
+}
+
+fn zstd_reader(path: &Path) -> Result<impl std::io::Read> {
+    let mut d = zstd::stream::read::Decoder::new(fs::File::open(path).with_context(|| format!("open {}", path.display()))?)?;
+    d.window_log_max(31)?;
+    Ok(d)
 }
 
 fn hash_file(path: &Path) -> Result<(u64, String)> {
@@ -4269,12 +4322,367 @@ pub fn moment(c: &Connection, id: i64) -> Result<Value> {
 }
 
 impl Space {
-    /// Newest Chrome import in the space.
+    /// Newest Chrome import in the space (its folder in data/).
     pub fn latest_chrome(&self) -> Option<PathBuf> {
         let mut v: Vec<PathBuf> = fs::read_dir(self.chrome_root()).ok()?.flatten().map(|e| e.path()).filter(|p| p.join("manifest.json").is_file()).collect();
         v.sort();
         v.pop()
     }
+
+    /// Decoded JSON of the newest Chrome import (a folder with manifest.json + profiles/).
+    pub fn latest_decoded(&self) -> Result<Option<PathBuf>> {
+        self.latest_chrome().map(|s| self.decoded(&s)).transpose()
+    }
+
+    // ---- content-addressed store: every distinct raw Chrome file once, as data/blobs/<sha>.zst ----
+
+    pub fn blobs_dir(&self) -> PathBuf {
+        self.data_dir().join("blobs")
+    }
+
+    /// Decoded JSON of Chrome imports: derived from raw files, so it lives in cache/.
+    pub fn decoded_root(&self) -> PathBuf {
+        self.cache_dir().join("decoded").join("chrome")
+    }
+
+    fn blob_path(&self, sha: &str) -> PathBuf {
+        self.blobs_dir().join(&sha[..2]).join(format!("{sha}.zst"))
+    }
+
+    /// Store a file's bytes once. A new blob is kept only after it decompresses to the same sha256.
+    /// Returns (size, sha256, compressed bytes added: 0 when the content was already stored).
+    fn put_blob(&self, file: &Path) -> Result<(u64, String, u64)> {
+        let (size, sha) = hash_file(file)?;
+        let dst = self.blob_path(&sha);
+        if dst.is_file() {
+            return Ok((size, sha, 0));
+        }
+        fs::create_dir_all(dst.parent().unwrap())?;
+        let tmp = unique_tmp(&dst);
+        zstd_compress(file, &tmp)?;
+        let (s2, sha2) = hash_reader(zstd_reader(&tmp)?)?;
+        if (s2, &sha2) != (size, &sha) {
+            let _ = fs::remove_file(&tmp);
+            bail!("{}: compressed blob does not round-trip (sha256 {sha2} != {sha}); nothing changed", file.display());
+        }
+        if let Err(e) = fs::rename(&tmp, &dst) {
+            let _ = fs::remove_file(&tmp);
+            if !dst.is_file() {
+                return Err(e.into());
+            }
+        }
+        Ok((size, sha, fs::metadata(&dst)?.len()))
+    }
+
+    /// Write a blob's original bytes to `dst`, checking size and sha256 on the way.
+    fn restore_blob(&self, f: &StoredFile, dst: &Path) -> Result<()> {
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p)?;
+        }
+        let tmp = unique_tmp(dst);
+        let (n, sha) = {
+            let mut w = std::io::BufWriter::new(fs::File::create(&tmp)?);
+            let r = copy_hashing(zstd_reader(&self.blob_path(&f.sha256)).with_context(|| format!("blob of {}", f.path))?, &mut w)?;
+            use std::io::Write;
+            w.flush()?;
+            r
+        };
+        if (n, sha.as_str()) != (f.size, f.sha256.as_str()) {
+            let _ = fs::remove_file(&tmp);
+            bail!("{}: blob {} restored to {n} bytes / sha256 {sha}, expected {} / {}", f.path, f.sha256, f.size, f.sha256);
+        }
+        if let Err(e) = fs::rename(&tmp, dst) {
+            let _ = fs::remove_file(&tmp);
+            if !dst.is_file() {
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Move a Chrome import's raw/ into the blob store, leaving manifest.json + files.json. Every
+    /// file is cross-checked against the sha256 the manifest recorded at import time; raw/ is
+    /// removed only after files.json is written and every blob round-tripped.
+    pub fn pack_chrome(&self, src: &Path) -> Result<Value> {
+        let raw = src.join("raw");
+        if !raw.is_dir() {
+            return Ok(json!({"source": src.file_name().map(|n| n.to_string_lossy().into_owned()), "packed": false}));
+        }
+        let t = std::time::Instant::now();
+        let expected = manifest_shas(src);
+        let mut paths = Vec::new();
+        let mut stack = vec![raw.clone()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d)?.flatten() {
+                let p = e.path();
+                if p.is_dir() { stack.push(p) } else { paths.push(p) }
+            }
+        }
+        paths.sort();
+        let (mut files, mut bytes, mut added) = (Vec::new(), 0u64, 0u64);
+        for p in paths {
+            let rel = p.strip_prefix(&raw).unwrap().to_string_lossy().replace('\\', "/");
+            let (size, sha, stored) = self.put_blob(&p)?;
+            if let Some(e) = expected.get(&rel) {
+                if e != &sha {
+                    bail!("{}: raw/{rel} has sha256 {sha} but the manifest recorded {e}; not packed", src.display());
+                }
+            }
+            bytes += size;
+            added += stored;
+            files.push(StoredFile { path: rel, size, sha256: sha });
+        }
+        let doc = json!({"format": "ownurls.files.v1", "blobs": "data/blobs/<sha256[0..2]>/<sha256>.zst", "files": files});
+        let tmp = unique_tmp(&src.join("files.json"));
+        fs::write(&tmp, serde_json::to_vec_pretty(&doc)?)?;
+        fs::rename(&tmp, src.join("files.json"))?;
+        fs::remove_dir_all(&raw).with_context(|| format!("remove {} after packing (all files are in the blob store)", raw.display()))?;
+        let r = json!({"source": src.file_name().map(|n| n.to_string_lossy().into_owned()), "packed": true, "files": files.len(),
+            "bytes": bytes, "blob_bytes_added": added, "seconds": t.elapsed().as_secs_f64()});
+        eprintln!("ownurls: packed {}: {} files, {:.1} MB -> {:.1} MB new in data/blobs ({:.1}s)", r["source"].as_str().unwrap_or(""), files.len(), bytes as f64 / 1e6, added as f64 / 1e6, t.elapsed().as_secs_f64());
+        Ok(r)
+    }
+
+    /// Restore a Chrome import as it was stored before packing: `<dest>/manifest.json` + `<dest>/raw/`,
+    /// byte-identical (every file's size and sha256 checked). Returns the number of raw files.
+    pub fn extract_chrome(&self, src: &Path, dest: &Path) -> Result<usize> {
+        let files = stored_files(src)?;
+        fs::create_dir_all(dest)?;
+        fs::copy(src.join("manifest.json"), dest.join("manifest.json"))?;
+        for f in &files {
+            self.restore_blob(f, &safe_join(&dest.join("raw"), &f.path)?)?;
+        }
+        Ok(files.len())
+    }
+
+    /// One raw file of a Chrome import as a plain file (SQLite can't read .zst): raw/ when the import
+    /// isn't packed, otherwise restored from the blob store into cache/raw/<stamp>/ once.
+    pub fn raw_file(&self, src: &Path, rel: &str) -> Result<Option<PathBuf>> {
+        let plain = safe_join(&src.join("raw"), rel)?;
+        if plain.is_file() {
+            return Ok(Some(plain));
+        }
+        let cached = safe_join(&self.cache_dir().join("raw").join(src.file_name().unwrap()), rel)?;
+        if cached.is_file() {
+            return Ok(Some(cached));
+        }
+        if !src.join("files.json").is_file() {
+            return Ok(None);
+        }
+        let Some(f) = stored_files(src)?.into_iter().find(|f| f.path == rel) else { return Ok(None) };
+        self.restore_blob(&f, &cached)?;
+        Ok(Some(cached))
+    }
+
+    /// The decoded JSON of a Chrome import (a folder with manifest.json + profiles/). Imports from
+    /// before the blob store keep it in data/; otherwise cache/decoded/, regenerated when missing.
+    pub fn decoded(&self, src: &Path) -> Result<PathBuf> {
+        if src.join("profiles").is_dir() {
+            return Ok(src.to_path_buf());
+        }
+        let out = self.decoded_root().join(src.file_name().unwrap());
+        if !out.join(".complete").is_file() {
+            self.redecode(src, &out)?;
+        }
+        Ok(out)
+    }
+
+    /// Decode a Chrome import again from its raw files (raw/ or the blob store) into `out`.
+    fn redecode(&self, src: &Path, out: &Path) -> Result<()> {
+        let _ = fs::remove_dir_all(out);
+        let manifest = read_json(&src.join("manifest.json")).with_context(|| format!("read {}/manifest.json", src.display()))?;
+        let tmp = self.cache_dir().join("tmp").join(format!("raw-{}-{}", src.file_name().unwrap().to_string_lossy(), std::process::id()));
+        let raw = if src.join("raw").is_dir() {
+            src.join("raw")
+        } else {
+            let _ = fs::remove_dir_all(&tmp);
+            self.extract_chrome(src, &tmp)?;
+            tmp.join("raw")
+        };
+        let mut report = Vec::new();
+        for p in manifest["profiles"].as_array().into_iter().flatten() {
+            let dir = p["profile"]["dir"].as_str().unwrap_or_default();
+            let copied: Vec<String> = p["files"].as_array().into_iter().flatten().filter(|f| f["status"] == "copied").filter_map(|f| f["path"].as_str().map(str::to_string)).collect();
+            let d = crate::importer::decode_profile(&raw, out, dir, &p["profile"], &copied, true);
+            report.push(json!({"profile": dir, "summary": d.summary, "errors": d.errors}));
+        }
+        let _ = fs::remove_dir_all(&tmp);
+        fs::copy(src.join("manifest.json"), out.join("manifest.json"))?;
+        fs::write(out.join("decode_report.json"), serde_json::to_vec_pretty(&report)?)?;
+        fs::write(out.join(".complete"), b"")?;
+        Ok(())
+    }
+
+    /// cache/ keeps decoded JSON and restored raw files for the newest import only (the tree and the
+    /// icons use it); older ones are regenerated from the blob store when a reindex needs them.
+    fn prune_decoded(&self) {
+        let latest = self.latest_chrome().and_then(|p| p.file_name().map(|n| n.to_owned()));
+        for root in [self.decoded_root(), self.cache_dir().join("raw")] {
+            for e in fs::read_dir(root).into_iter().flatten().flatten() {
+                if Some(e.file_name()) != latest {
+                    let _ = fs::remove_dir_all(e.path());
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(self.cache_dir().join("tmp"));
+    }
+
+    /// Bring Chrome imports from before the blob store to it: decode again from raw/ and compare with
+    /// the stored decoded JSON, pack raw/ into blobs, and drop the stored decoded JSON only when the
+    /// new decode is identical (otherwise it stays in data/ and the differences are reported).
+    /// With `mark`, only reports what would happen.
+    pub fn migrate_chrome(&self, mark: bool) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        let mut srcs: Vec<PathBuf> = fs::read_dir(self.chrome_root()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("manifest.json").is_file()).collect();
+        srcs.sort();
+        for src in srcs {
+            let (has_raw, has_decoded) = (src.join("raw").is_dir(), src.join("profiles").is_dir());
+            if !has_raw && !has_decoded {
+                continue;
+            }
+            let name = src.file_name().unwrap().to_string_lossy().into_owned();
+            if mark {
+                out.push(json!({"source": name, "raw_bytes": dir_bytes(&src.join("raw")), "decoded_bytes": dir_bytes(&src.join("profiles")), "done": false}));
+                continue;
+            }
+            let mut r = json!({"source": name, "decoded_bytes": dir_bytes(&src.join("profiles"))});
+            let differences = if has_decoded {
+                eprintln!("ownurls: {name}: decoding again from raw/ to compare with the stored decoded JSON");
+                let fresh = self.cache_dir().join("tmp").join(format!("redecode-{name}"));
+                self.redecode(&src, &fresh)?;
+                let d = compare_decoded(&src.join("profiles"), &fresh.join("profiles"))?;
+                let _ = fs::remove_dir_all(&fresh);
+                d
+            } else {
+                Vec::new()
+            };
+            if has_raw {
+                r["pack"] = self.pack_chrome(&src)?;
+            }
+            if has_decoded && differences.is_empty() {
+                fs::remove_dir_all(src.join("profiles"))?;
+                r["decoded"] = json!("identical when decoded again from raw: removed from data/ (regenerated in cache/)");
+            } else if has_decoded {
+                r["decoded"] = json!("kept in data/: decoding again gives other output");
+                r["differences"] = json!(differences.iter().take(20).collect::<Vec<_>>());
+                r["difference_count"] = json!(differences.len());
+            }
+            out.push(r);
+        }
+        self.prune_decoded();
+        Ok(out)
+    }
+}
+
+/// One raw file of a packed Chrome import (files.json).
+#[derive(Serialize, Deserialize, Clone)]
+struct StoredFile {
+    path: String,
+    size: u64,
+    sha256: String,
+}
+
+fn stored_files(src: &Path) -> Result<Vec<StoredFile>> {
+    let v = read_json(&src.join("files.json")).with_context(|| format!("{} is not packed (no readable files.json)", src.display()))?;
+    Ok(serde_json::from_value(v["files"].clone())?)
+}
+
+/// path (relative to raw/) -> sha256 of every file the import recorded as copied.
+fn manifest_shas(src: &Path) -> HashMap<String, String> {
+    let m = read_json(&src.join("manifest.json")).unwrap_or(Value::Null);
+    let mut out = HashMap::new();
+    let files = std::iter::once(&m["local_state"]).chain(m["profiles"].as_array().into_iter().flatten().flat_map(|p| p["files"].as_array().into_iter().flatten()));
+    for f in files {
+        if let (Some(p), Some(s)) = (f["path"].as_str(), f["sha256"].as_str()) {
+            out.insert(p.to_string(), s.to_string());
+        }
+    }
+    out
+}
+
+/// `base/rel` for a relative path from a stored list, refusing `..`, absolute paths and drive prefixes.
+fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
+    let p = Path::new(rel);
+    if p.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        bail!("refusing unsafe stored path {rel:?}");
+    }
+    Ok(base.join(p))
+}
+
+fn unique_tmp(dst: &Path) -> PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    PathBuf::from(format!("{}.tmp-{}-{}", dst.display(), std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)))
+}
+
+fn dir_bytes(d: &Path) -> u64 {
+    let mut n = 0;
+    let mut stack = vec![d.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => stack.push(e.path()),
+                Ok(m) => n += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    n
+}
+
+/// Differences between two decoded trees: files only on one side, and files whose content differs.
+/// JSON is compared as values (key order doesn't matter), JSON lines line by line.
+fn compare_decoded(stored: &Path, fresh: &Path) -> Result<Vec<String>> {
+    let list = |root: &Path| -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.insert(p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        out
+    };
+    let (a, b) = (list(stored), list(fresh));
+    let mut diffs: Vec<String> = a.difference(&b).map(|f| format!("only stored: {f}")).chain(b.difference(&a).map(|f| format!("only new: {f}"))).collect();
+    for f in a.intersection(&b) {
+        let (x, y) = (fs::read(stored.join(f))?, fs::read(fresh.join(f))?);
+        if x == y {
+            continue;
+        }
+        let same = if f.ends_with(".jsonl") {
+            let lines = |b: &[u8]| -> Vec<Option<Value>> { b.split(|&c| c == b'\n').filter(|l| !l.is_empty()).map(|l| serde_json::from_slice(l).ok()).collect() };
+            let (lx, ly) = (lines(&x), lines(&y));
+            lx.len() == ly.len() && lx.iter().zip(&ly).all(|(p, q)| p.is_some() && p == q)
+        } else {
+            matches!((serde_json::from_slice::<Value>(&x), serde_json::from_slice::<Value>(&y)), (Ok(p), Ok(q)) if p == q)
+        };
+        if !same {
+            diffs.push(format!("differs: {f} ({} vs {} bytes)", x.len(), y.len()));
+        }
+    }
+    Ok(diffs)
+}
+
+fn copy_hashing(mut r: impl std::io::Read, w: &mut impl std::io::Write) -> Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut n = 0u64;
+    loop {
+        let k = r.read(&mut buf)?;
+        if k == 0 {
+            break;
+        }
+        h.update(&buf[..k]);
+        w.write_all(&buf[..k])?;
+        n += k as u64;
+    }
+    Ok((n, hex::encode(h.finalize())))
 }
 
 fn latest_session(pdir: &Path) -> Option<(String, Value)> {
@@ -4413,7 +4821,7 @@ pub fn full_tree(space: &Space, c: &Connection) -> Result<Value> {
         lap = std::time::Instant::now();
     };
     let mut roots = Vec::new();
-    if let Some(snap) = space.latest_chrome() {
+    if let Some(snap) = space.latest_decoded()? {
         let host = read_json(&snap.join("manifest.json")).and_then(|m| m["host"].as_str().map(str::to_string)).unwrap_or_else(crate::importer::host_name);
         let mut dirs: Vec<PathBuf> = fs::read_dir(snap.join("profiles"))?.flatten().map(|e| e.path()).collect();
         dirs.sort();
@@ -4769,14 +5177,12 @@ fn count_tabs(ws: &[MWindow]) -> usize {
 /// Falls back to any page of the same site, and to other profiles when `profile` has none.
 pub fn favicon(space: &Space, profile: &str, url: &str) -> Result<Option<Vec<u8>>> {
     let Some(snap) = space.latest_chrome() else { return Ok(None) };
-    let mut profiles: Vec<String> = fs::read_dir(snap.join("raw"))?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let manifest = read_json(&snap.join("manifest.json")).unwrap_or(Value::Null);
+    let mut profiles: Vec<String> = manifest["profiles"].as_array().into_iter().flatten().filter_map(|p| p["profile"]["dir"].as_str().map(str::to_string)).collect();
     profiles.sort_by_key(|p| p != profile);
     let site = url.split('/').take(3).collect::<Vec<_>>().join("/") + "/";
     for p in profiles {
-        let db = snap.join("raw").join(&p).join("Favicons");
-        if p.contains("..") || !db.is_file() {
-            continue;
-        }
+        let Ok(Some(db)) = space.raw_file(&snap, &format!("{p}/Favicons")) else { continue };
         let conn = crate::history::open(&db)?;
         let q = "SELECT b.image_data FROM icon_mapping m JOIN favicon_bitmaps b ON b.icon_id = m.icon_id WHERE m.page_url = ?1 ORDER BY abs(b.width - 16) LIMIT 1";
         let found: Option<Vec<u8>> = conn.query_row(q, [url], |r| r.get(0)).optional()?;
@@ -4803,6 +5209,7 @@ fn source_of(space: &Space, p: &Path) -> String {
 /// nothing that differs is touched. With `mark`, nothing on disk changes: the duplicate groups are
 /// only recorded (file_dups) so the app shows bases and mirrors. Returns the per-source report.
 pub fn gc(space: &Space, mark: bool) -> Result<Value> {
+    let chrome = space.migrate_chrome(mark)?;
     let compressed = space.compress_sources(mark)?;
     let c = space.connect()?;
     let was_linked: HashMap<String, bool> =
@@ -4867,7 +5274,7 @@ pub fn gc(space: &Space, mark: bool) -> Result<Value> {
     }
     tx.commit()?;
     Ok(json!({"mode": if mark { "mark (nothing changed on disk)" } else { "link" }, "duplicate_files": rows.len(),
-        "linked_now": linked, "bytes_linked_now": bytes, "compressed": compressed, "sources": duplicate_report(&c)?}))
+        "linked_now": linked, "bytes_linked_now": bytes, "compressed": compressed, "chrome_blobs": chrome, "sources": duplicate_report(&c)?}))
 }
 
 /// Human-readable gc report: one block per source.
@@ -4887,6 +5294,25 @@ pub fn gc_text(r: &Value) -> String {
             s += &format!("would compress {} Session Buddy sources ({:.1} MB) to .zst\n", comp.len(), sum("bytes") / 1e6);
         } else {
             s += &format!("compressed {} Session Buddy sources: {:.1} MB -> {:.1} MB (verified by sha256)\n", comp.len(), sum("bytes") / 1e6, sum("compressed") / 1e6);
+        }
+    }
+    for x in r["chrome_blobs"].as_array().into_iter().flatten() {
+        let src = x["source"].as_str().unwrap_or("");
+        if x["done"] == false {
+            s += &format!("would move chrome/{src} to data/blobs: raw {} + decoded JSON {} (decoded is regenerated in cache/)\n", mb(&x["raw_bytes"]), mb(&x["decoded_bytes"]));
+            continue;
+        }
+        if x["pack"]["packed"] == true {
+            s += &format!("packed chrome/{src}: {} files, {} -> {} new in data/blobs (verified by sha256)\n", x["pack"]["files"], mb(&x["pack"]["bytes"]), mb(&x["pack"]["blob_bytes_added"]));
+        }
+        if let Some(d) = x["decoded"].as_str() {
+            s += &format!("  decoded JSON ({}): {d}\n", mb(&x["decoded_bytes"]));
+        }
+        for d in x["differences"].as_array().into_iter().flatten() {
+            s += &format!("    {}\n", d.as_str().unwrap_or(""));
+        }
+        if x["difference_count"].as_u64().unwrap_or(0) > 20 {
+            s += &format!("    ... {} differences in all\n", x["difference_count"]);
         }
     }
     for x in r["sources"].as_array().into_iter().flatten() {
@@ -5045,6 +5471,98 @@ mod tests {
         let v = space.verify_session_buddy(&other).unwrap();
         assert_eq!(v["safe_to_delete"], false);
         assert!(!v["content_missing"].as_array().unwrap().is_empty());
+    }
+
+    /// A Chrome import as `import` leaves it in a space before packing: raw/ + manifest.json.
+    fn fake_chrome_import(space: &Space, stamp: &str, bookmarks: &str) -> PathBuf {
+        let src = space.chrome_root().join(stamp);
+        let raw = src.join("raw");
+        fs::create_dir_all(raw.join("Default")).unwrap();
+        fs::write(raw.join("Local State"), "{}").unwrap();
+        fs::write(raw.join("Default/Bookmarks"), bookmarks).unwrap();
+        fs::write(raw.join("Default/Preferences"), r#"{"same":1}"#).unwrap();
+        let file = |rel: &str| {
+            let (size, sha) = hash_file(&raw.join(rel)).unwrap();
+            json!({"path": rel, "status": "copied", "size": size, "sha256": sha})
+        };
+        let manifest = json!({"tool": "ownurls", "created": "2026-11-30T10:00:00Z", "host": "test", "local_state": file("Local State"),
+            "profiles": [{"profile": {"dir": "Default", "name": "P"}, "files": [file("Default/Bookmarks"), file("Default/Preferences")], "summary": {}, "warnings": [], "errors": []}]});
+        fs::write(src.join("manifest.json"), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        src
+    }
+
+    fn bookmarks_with(url: &str) -> String {
+        format!(r#"{{"roots":{{"bookmark_bar":{{"type":"folder","name":"Bar","children":[{{"type":"url","name":"A","url":"{url}","id":"1"}}]}}}}}}"#)
+    }
+
+    fn count_files(d: &Path) -> usize {
+        fs::read_dir(d).into_iter().flatten().flatten().map(|e| if e.path().is_dir() { count_files(&e.path()) } else { 1 }).sum()
+    }
+
+    #[test]
+    fn chrome_imports_are_stored_once_in_blobs_and_decoded_into_cache() {
+        let dir = crate::testdir::tempdir().unwrap();
+        let space = Space::create(&dir.path().join("sp"), None).unwrap();
+        let a = fake_chrome_import(&space, "2026-11-30T10-00-00", &bookmarks_with("https://a.example/"));
+        let b = fake_chrome_import(&space, "2026-11-30T11-00-00", &bookmarks_with("https://b.example/"));
+        let sa = space.add_chrome(&a).unwrap();
+        assert_eq!(sa["packed"]["files"], 3);
+        let sb = space.add_chrome(&b).unwrap();
+        assert_eq!(count_files(&space.blobs_dir()), 4, "Local State and Preferences are stored once; only the changed Bookmarks adds a blob");
+        assert!(sb["packed"]["blob_bytes_added"].as_u64().unwrap() > 0);
+        assert!(!a.join("raw").exists() && a.join("files.json").is_file() && !a.join("profiles").exists());
+        // Decoded JSON is in cache/, for the newest import only.
+        assert!(!space.decoded_root().join("2026-11-30T10-00-00").exists());
+        let latest = space.latest_decoded().unwrap().unwrap();
+        assert!(latest.starts_with(space.cache_dir()));
+        assert!(fs::read_to_string(latest.join("profiles/Default/bookmarks_flat.jsonl")).unwrap().contains("https://b.example/"));
+        let c = space.connect().unwrap();
+        let r = search(&c, "example", "", "", "rel", 20, 0).unwrap();
+        let urls: Vec<&str> = r["results"].as_array().unwrap().iter().filter_map(|x| x["url"].as_str()).collect();
+        assert!(urls.contains(&"https://a.example/") && urls.contains(&"https://b.example/"), "{urls:?}");
+        // The original files come back byte-identical.
+        let out = dir.path().join("restored");
+        assert_eq!(space.extract_chrome(&a, &out).unwrap(), 3);
+        assert_eq!(fs::read_to_string(out.join("raw/Default/Bookmarks")).unwrap(), bookmarks_with("https://a.example/"));
+        assert!(out.join("manifest.json").is_file());
+        // A reindex decodes the older import again from the blob store: same counts.
+        drop(c);
+        let before = space.stats().unwrap();
+        let after = space.reindex().unwrap();
+        assert_eq!((before.moments, before.items, before.sources), (after.moments, after.items, after.sources));
+        // One raw file on demand (the icons read Favicons this way).
+        let p = space.raw_file(&b, "Default/Preferences").unwrap().unwrap();
+        assert_eq!(fs::read_to_string(p).unwrap(), r#"{"same":1}"#);
+        // A damaged blob is refused, not restored.
+        let f = stored_files(&a).unwrap().into_iter().find(|f| f.path == "Default/Bookmarks").unwrap();
+        fs::write(space.blob_path(&f.sha256), b"garbage").unwrap();
+        assert!(space.extract_chrome(&a, &dir.path().join("r2")).is_err());
+    }
+
+    #[test]
+    fn older_chrome_imports_move_to_blobs_and_keep_decoded_json_that_differs() {
+        let dir = crate::testdir::tempdir().unwrap();
+        let space = Space::create(&dir.path().join("sp"), None).unwrap();
+        let a = fake_chrome_import(&space, "2026-11-30T10-00-00", &bookmarks_with("https://a.example/"));
+        let b = fake_chrome_import(&space, "2026-11-30T11-00-00", &bookmarks_with("https://b.example/"));
+        // The layout before the blob store: decoded JSON next to raw/ in data/.
+        for s in [&a, &b] {
+            let t = dir.path().join("t").join(s.file_name().unwrap());
+            space.redecode(s, &t).unwrap();
+            fs::rename(t.join("profiles"), s.join("profiles")).unwrap();
+        }
+        // b's stored decoded JSON has a line that decoding the raw files again doesn't give.
+        let f = b.join("profiles/Default/bookmarks_flat.jsonl");
+        fs::write(&f, fs::read_to_string(&f).unwrap() + "{\"url\":\"https://extra.example/\"}\n").unwrap();
+        let marked = space.migrate_chrome(true).unwrap();
+        assert_eq!(marked.len(), 2);
+        assert!(a.join("raw").is_dir(), "mark changes nothing");
+        let r = space.migrate_chrome(false).unwrap();
+        assert!(!a.join("profiles").exists() && !a.join("raw").exists(), "{r:?}");
+        assert!(b.join("profiles").is_dir() && !b.join("raw").exists(), "differing decoded JSON is kept");
+        assert_eq!(r[1]["difference_count"], 1, "{r:?}");
+        assert_eq!(space.decoded(&b).unwrap(), b, "b keeps decoding from its stored JSON");
+        assert_eq!(count_files(&space.blobs_dir()), 4);
     }
 
     #[test]
