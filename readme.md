@@ -20,44 +20,51 @@ OwnUrls copies Chrome's own files byte for byte and decodes them into JSON. It c
 
 ## Usage
 
-`ownurls.rs` is a single-file script. Its dependencies are `//DEPS` lines at the top, and it runs with [rbang](../2026-11-28--rbang):
+`ownurls.rs` is a single-file script. Its dependencies are `//DEPS` lines at the top. Install it with
+scoopix (`scoopix install ./ownurls.rs --approve-rustc-build`), or run it from source with
+[rbang](../2026-11-28--rbang) (`rbang ownurls.rs <command>`).
+
+A space is a folder that collects data sources over time. Every source is stored byte for byte. The
+search index is derived from the sources and can always be rebuilt.
 
 ```bash
-rbang ownurls.rs profiles                      # list profiles
-rbang ownurls.rs import                        # all profiles -> snapshots/<timestamp>/
-rbang ownurls.rs import --profile "Profile 10" --out D:/backups/chrome
-rbang ownurls.rs decode path/to/Session_123    # decode one Session_/Tabs_ file to stdout
+ownurls space create ~/ownurls-space --name "my urls"   # once
+ownurls import chrome                     # this user's Chrome, all profiles (also: plain `ownurls import`)
+ownurls import chrome --profile "Profile 10"
+ownurls import ~/Downloads/backup.json    # recognised by content: a Session Buddy backup,
+ownurls import ~/Downloads                #   a folder of them, a Chrome user-data or profile folder
+ownurls                                   # serve the default space on http://127.0.0.1:8765/ (tray icon)
+ownurls space stats                       # counts of sources, moments and items
+ownurls space verify ~/Downloads/*session-buddy*.json   # are the originals fully held? (safe to delete)
+ownurls space reindex                     # rebuild cache/ from data/
+ownurls space gc --mark                   # record duplicates only
+ownurls space gc                          # also hard-link identical files, compress sources
+ownurls space backup                      # rsync data/ to a remembered destination (below)
+ownurls advanced profiles | decode <Session_ file> | chrome-extension <dir> | snapshot --out <dir>
 ```
 
-## Space: collect sources, search and browse
-
-A space is a folder that collects data sources over time. Every source is stored byte for byte. The search index is derived from the sources and can always be rebuilt.
-
-```bash
-rbang ownurls.rs space create E:/home/me/ownurls-space --name "my urls"
-rbang ownurls.rs import --space E:/home/me/ownurls-space                       # Chrome, all profiles
-rbang ownurls.rs import-session-buddy --space E:/home/me/ownurls-space E:/home/me/Downloads/*session-buddy*.json
-rbang ownurls.rs space verify E:/home/me/ownurls-space E:/home/me/Downloads/*session-buddy*.json
-rbang ownurls.rs serve --space E:/home/me/ownurls-space                        # http://127.0.0.1:8765/
-rbang ownurls.rs space reindex E:/home/me/ownurls-space                        # rebuild cache/ from data/
-rbang ownurls.rs space gc --mark E:/home/me/ownurls-space                      # record duplicates only
-rbang ownurls.rs space gc E:/home/me/ownurls-space                             # also hard-link identical files, compress sources
-```
+Imports always go into a space, and every `space` command but `create` takes the space as an
+optional first argument (`ownurls space stats ~/other-space`). Without one, the default space is
+used: `OWNURLS_SPACE`, else the current directory if it is a space, else the last space named
+explicitly (remembered in `%APPDATA%/ownurls/config.json`, or `~/.config/ownurls/` elsewhere). With a
+single space, that is always the one. `import` checks every argument before it imports anything; an
+unknown file fails with the list of types it reads. The old spellings (`import --space`,
+`import-session-buddy`, top-level `profiles`, `decode`, `chrome-extension`) still work.
 
 Paths work in both styles on Windows (`E:/x`, `E:\x`, Git Bash `/e/x`).
 
-**`ownurls` with no command serves the default space** on http://127.0.0.1:8765/. The default is
-`OWNURLS_SPACE`, else the current directory if it is a space, else the last space used with an
-explicit path (`serve --space`, `import --space`, `import-session-buddy`, `space create`; remembered in
-`%APPDATA%/ownurls/config.json`, or `~/.config/ownurls/` elsewhere). Started again while it runs, it
-opens the browser on the running one instead of failing.
+**`ownurls` with no command serves the default space** on http://127.0.0.1:8765/. Started again
+while it runs, it opens the browser on the running one instead of failing.
+
+**The log** is at http://127.0.0.1:8765/log (linked from the page, also during an index rebuild) and
+in `%LOCALAPPDATA%/ownurls/logs/ownurls-<date>.log` (`$XDG_STATE_HOME` or `~/.local/state` elsewhere;
+kept 30 days). Useful when ownurls starts from a shortcut or at login and has no console.
 
 On Windows, `serve` shows a tray icon (a green target) with a "running" balloon: double-click opens
-the UI, right-click shows Open, what it is doing (for example the index rebuild with the time left),
-the space, the full version and Quit (`--no-tray` turns it off). `space reindex` shows the icon too
-while it runs. Started by
-double-click, it releases its console window, so only the tray remains; errors then appear in a
-message box.
+the UI, right-click shows Open, Show log, Open log folder, what it is doing (for example the index
+rebuild with the time left), the space, the backup age, the full version and Quit (`--no-tray` turns
+it off). `space reindex` shows the icon too while it runs. Started by double-click, it releases its
+console window, so only the tray remains; errors then appear in a message box.
 
 ### Layout, backup and resync
 
@@ -87,7 +94,7 @@ last successful backup in the user config (`%APPDATA%/ownurls/config.json`), nev
 balloon reminds you once per start.
 
 ```bash
-ownurls space backup --to <user>@<host>:<backup-dir>/ --rsh "ssh -p <port> -o BatchMode=yes"   --rsync-path /opt/bin/rsync          # first time (Synology: rsync is /opt/bin/rsync); remembered
+ownurls space backup --to <user>@<host>:<backup-dir>/ --rsh "ssh -p <port> -o BatchMode=yes"   --rsync-path /opt/bin/rsync          # first time (on some NAS systems rsync is /opt/bin/rsync); remembered
 ownurls space backup                   # every later time: the default space, same destination
 ownurls space backup --dry-run         # what would be copied
 ownurls space backup --mirror          # make the backup identical: lists what it would delete first,
@@ -101,8 +108,8 @@ On Windows it runs the MSYS2 rsync (with its own ssh, never Windows OpenSSH). By
 rsync --itemize-changes --recursive --links --times --no-perms --modify-window=1 --partial \
   --rsh="ssh -p <port>" <space>/data <user>@<host>:<backup-dir>/
 rsync -a <space>/data/ <other-disk>/ownurls-space/data/                         # another local disk
-robocopy ~\ownurls-space\data F:\backup\ownurls-space\data /E      # cmd
-rbang ownurls.rs space reindex F:/backup/ownurls-space                          # only when you use the copy
+robocopy C:\Users\me\ownurls-space\data F:\backup\ownurls-space\data /E        # cmd
+ownurls space reindex F:/backup/ownurls-space                                   # only when you use the copy
 ```
 
 Without `--delete` (rsync) or `/MIR` (robocopy), the backup never loses a source, even when the space

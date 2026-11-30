@@ -11,6 +11,21 @@ const VERSION: &str = "0.1.0";
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
+// Everything ownurls prints also goes to its log (`mod log`): the /log page and, while serving, a log
+// file. These shadow std's print macros in the whole file.
+macro_rules! println {
+    ($($t:tt)*) => { $crate::log::out_line(&::std::format!($($t)*)) };
+}
+macro_rules! eprintln {
+    ($($t:tt)*) => { $crate::log::err_line(&::std::format!($($t)*)) };
+}
+macro_rules! print {
+    ($($t:tt)*) => { $crate::log::out_text(&::std::format!($($t)*)) };
+}
+macro_rules! eprint {
+    ($($t:tt)*) => { $crate::log::err_text(&::std::format!($($t)*)) };
+}
+
 /// The full version, `0.1.0-<commit date>.<count>.<branch>.g<commit>.h<source hash>`: set at compile
 /// time by rbang (SCRIPT_VERSION); for a scoopix install, the version folder the exe runs from
 /// (`~/.scoopix/apps/ownurls/<version>/bin/ownurls.exe`); otherwise VERSION-dev and the build time.
@@ -35,6 +50,149 @@ fn full_version() -> &'static str {
             None => format!("{VERSION}-dev"),
         }
     })
+}
+
+/// What ownurls printed, for a user who started it from a shortcut or at login and has no console:
+/// the last lines in memory (the /log page) and, while serving, a log file per day in the user's
+/// state folder (`%LOCALAPPDATA%/ownurls/logs` on Windows, `$XDG_STATE_HOME` or `~/.local/state`
+/// elsewhere), kept 30 days.
+pub mod log {
+    use std::collections::VecDeque;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    const KEEP_LINES: usize = 5000;
+    const KEEP_DAYS: u64 = 30;
+
+    struct Log {
+        next: u64,
+        lines: VecDeque<(u64, String)>,
+        partial: String,
+        file: Option<std::fs::File>,
+        path: Option<PathBuf>,
+    }
+    static LOG: Mutex<Log> = Mutex::new(Log { next: 1, lines: VecDeque::new(), partial: String::new(), file: None, path: None });
+
+    pub fn out_line(s: &str) {
+        std::println!("{s}");
+        record(s, true);
+    }
+    pub fn err_line(s: &str) {
+        std::eprintln!("{s}");
+        record(s, true);
+    }
+    pub fn out_text(s: &str) {
+        std::print!("{s}");
+        record(s, false);
+    }
+    pub fn err_text(s: &str) {
+        std::eprint!("{s}");
+        record(s, false);
+    }
+
+    fn record(s: &str, newline: bool) {
+        if let Ok(mut g) = LOG.lock() {
+            take(&mut g, s, newline);
+        }
+    }
+
+    /// Complete lines get a local time stamp and go to memory and the file; a partial line waits.
+    fn take(g: &mut Log, s: &str, newline: bool) {
+        g.partial.push_str(s);
+        if newline {
+            g.partial.push('\n');
+        }
+        while let Some(i) = g.partial.find('\n') {
+            let line: String = g.partial.drain(..=i).collect();
+            let stamped = format!("{} {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"), line.trim_end_matches(['\r', '\n']));
+            if let Some(f) = g.file.as_mut() {
+                let _ = writeln!(f, "{stamped}");
+            }
+            let n = g.next;
+            g.next += 1;
+            g.lines.push_back((n, stamped));
+            if g.lines.len() > KEEP_LINES {
+                g.lines.pop_front();
+            }
+        }
+    }
+
+    /// The folder of the log files.
+    pub fn dir() -> Option<PathBuf> {
+        let base = if cfg!(windows) {
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        } else {
+            std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state")))
+        }?;
+        Some(base.join("ownurls").join("logs"))
+    }
+
+    /// The file this process writes to, once `to_file` ran.
+    pub fn file() -> Option<PathBuf> {
+        LOG.lock().ok()?.path.clone()
+    }
+
+    /// Write the log to `ownurls-<date>.log` from now on (appended; the lines printed so far go in
+    /// first), log panics too, and remove our log files older than 30 days.
+    pub fn to_file() -> Option<PathBuf> {
+        let dir = dir()?;
+        std::fs::create_dir_all(&dir).ok()?;
+        prune(&dir);
+        let path = dir.join(format!("ownurls-{}.log", chrono::Local::now().format("%Y-%m-%d")));
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
+        {
+            let mut g = LOG.lock().ok()?;
+            let _ = writeln!(file, "---- ownurls {} (pid {})", crate::full_version(), std::process::id());
+            for (_, l) in &g.lines {
+                let _ = writeln!(file, "{l}");
+            }
+            g.file = Some(file);
+            g.path = Some(path.clone());
+        }
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // try_lock: a panic while the log is locked must not hang.
+            if let Ok(mut g) = LOG.try_lock() {
+                take(&mut g, &format!("PANIC {info}"), true);
+            }
+            previous(info);
+        }));
+        Some(path)
+    }
+
+    fn prune(dir: &Path) {
+        let max_age = std::time::Duration::from_secs(KEEP_DAYS * 86400);
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > max_age);
+            if old && name.starts_with("ownurls-") && name.ends_with(".log") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
+    /// Lines numbered above `after`, oldest first, and the number the next line will get.
+    pub fn since(after: u64) -> (Vec<(u64, String)>, u64) {
+        let Ok(g) = LOG.lock() else { return (Vec::new(), 0) };
+        (g.lines.iter().filter(|(n, _)| *n > after).cloned().collect(), g.next)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn printed_text_becomes_stamped_lines_also_when_printed_in_pieces() {
+            let (_, start) = super::since(u64::MAX);
+            super::record("log-test-start-", false);
+            super::record("end", true);
+            super::record("second\nthird", true);
+            let (lines, _) = super::since(start - 1);
+            let texts: Vec<&str> = lines.iter().map(|(_, l)| l.as_str()).collect();
+            assert!(texts.iter().any(|l| l.ends_with(" log-test-start-end")), "{texts:?}");
+            assert!(texts.iter().any(|l| l.ends_with(" second")) && texts.iter().any(|l| l.ends_with(" third")), "{texts:?}");
+            assert!(texts.iter().all(|l| l.as_bytes().get(4) == Some(&b'-')), "starts with the date: {texts:?}");
+        }
+    }
 }
 
 /// Long-running work shows itself: on Windows a tray icon whose tooltip and menu carry the status.
@@ -78,33 +236,43 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Archive raw files and write structured JSON into a new timestamped snapshot directory.
+    /// Import into a space: `import chrome` (this user's Chrome, standard location) or
+    /// `import <file|dir>...` (each one recognised by its content).
+    ///
+    /// Recognised: a Session Buddy backup (nxs.json), a Chrome user-data folder (has `Local State`),
+    /// a Chrome profile folder (has `Preferences`, inside a user-data folder), and a folder holding
+    /// Session Buddy backups. Everything is checked before anything is imported.
     Import {
-        /// Root directory for snapshots.
-        #[arg(long, default_value = "snapshots")]
-        out: PathBuf,
-        /// Only these profiles (directory like "Profile 10" or display name). Repeatable.
+        /// `chrome` (the default), or files and folders.
+        #[arg(value_name = "chrome|FILE|DIR")]
+        what: Vec<String>,
+        /// Only these Chrome profiles (directory like "Profile 10" or display name). Repeatable.
         #[arg(long = "profile")]
         profiles: Vec<String>,
-        /// Import into this space (sources/chrome/<stamp>) and index it; overrides --out.
+        /// The space (default: OWNURLS_SPACE, the current directory if it is a space, or the last used).
         #[arg(long)]
         space: Option<PathBuf>,
+        /// Old spelling of `advanced snapshot --out`: a snapshot folder outside any space.
+        #[arg(long, hide = true)]
+        out: Option<PathBuf>,
     },
-    /// Copy Session Buddy backups (nxs.json) into a space verbatim and index them; duplicates are skipped.
+    /// Old spelling of `import <files>`.
+    #[command(hide = true)]
     ImportSessionBuddy {
         #[arg(long)]
-        space: PathBuf,
+        space: Option<PathBuf>,
         files: Vec<PathBuf>,
     },
     /// Manage a space: create, stats, backup, reindex, gc, verify, extract (`space --help`).
     ///
     /// A space is a folder: data/ holds every source byte for byte (back it up), cache/ the
-    /// derived index (rebuilt by reindex).
+    /// derived index (rebuilt by reindex). Every command but create works on the default space
+    /// when none is given: OWNURLS_SPACE, the current directory if it is a space, or the last used.
     Space {
         #[command(subcommand)]
         action: SpaceCommand,
     },
-    /// Serve the space's search and timeline UI on http://127.0.0.1:<port>/.
+    /// Serve the space's search and timeline UI on http://127.0.0.1:<port>/ (log at /log).
     Serve {
         /// Default: OWNURLS_SPACE, the current directory if it is a space, or the last space used.
         #[arg(long)]
@@ -115,12 +283,39 @@ enum Command {
         #[arg(long)]
         no_tray: bool,
     },
-    /// Write the "ownurls focus" Chrome extension (load unpacked once per profile) so 🎯 can focus open tabs.
+    /// Tools for checking and debugging: profiles, decode, chrome-extension, snapshot.
+    Advanced {
+        #[command(subcommand)]
+        action: AdvancedCommand,
+    },
+    /// Old spelling of `advanced chrome-extension`.
+    #[command(hide = true)]
     ChromeExtension { dir: PathBuf },
-    /// List profiles found in Local State and on disk.
+    /// Old spelling of `advanced profiles`.
+    #[command(hide = true)]
+    Profiles,
+    /// Old spelling of `advanced decode`.
+    #[command(hide = true)]
+    Decode { file: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum AdvancedCommand {
+    /// List Chrome profiles found in Local State and on disk.
     Profiles,
     /// Decode one Session_* or Tabs_* file to JSON on stdout.
     Decode { file: PathBuf },
+    /// Write the "ownurls focus" Chrome extension (load unpacked once per profile) so 🎯 can focus open tabs.
+    ChromeExtension { dir: PathBuf },
+    /// Copy Chrome's files and their structured JSON into a timestamped folder outside any space.
+    Snapshot {
+        /// Root directory for snapshots.
+        #[arg(long, default_value = "snapshots")]
+        out: PathBuf,
+        /// Only these profiles (directory like "Profile 10" or display name). Repeatable.
+        #[arg(long = "profile")]
+        profiles: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -132,11 +327,11 @@ enum SpaceCommand {
         name: Option<String>,
     },
     /// Show counts of sources, moments and items.
-    Stats { dir: PathBuf },
+    Stats { dir: Option<PathBuf> },
     /// Rebuild the index from data/ in a fresh cache/. The old cache/ is renamed to
     /// cache-<time>-todelete and kept, so nothing is lost if the rebuild fails.
     Reindex {
-        dir: PathBuf,
+        dir: Option<PathBuf>,
         /// Delete the old cache after the rebuild succeeds (never before, never on failure).
         #[arg(long)]
         delete_old_cache: bool,
@@ -144,7 +339,7 @@ enum SpaceCommand {
     /// Share storage between byte-identical source files (hard links); content is not changed.
     /// Prints per source what it holds itself (base) and what was identical elsewhere (mirror).
     Gc {
-        dir: PathBuf,
+        dir: Option<PathBuf>,
         /// Only record duplicates (shown in the app as base / mirror); change nothing on disk.
         #[arg(long)]
         mark: bool,
@@ -153,11 +348,14 @@ enum SpaceCommand {
         json: bool,
     },
     /// Check whether original Session Buddy files are fully held by the space (safe to delete).
-    Verify { dir: PathBuf, files: Vec<PathBuf> },
+    Verify {
+        /// [SPACE] FILE...: the first argument is the space when it is one.
+        #[arg(value_name = "SPACE|FILE", required = true)]
+        args: Vec<PathBuf>,
+    },
     /// Copy data/ with rsync to a backup (remembered in the user config, never in the repo).
     /// Without --mirror nothing is deleted on the backup side.
     Backup {
-        /// The space (default: OWNURLS_SPACE, the current directory if it is a space, or the last used).
         dir: Option<PathBuf>,
         /// Destination: user@host:dir or a folder; data/ goes into it. Remembered for next time.
         #[arg(long)]
@@ -165,7 +363,7 @@ enum SpaceCommand {
         /// ssh command for rsync, e.g. "ssh -p <port> -o BatchMode=yes". Remembered.
         #[arg(long)]
         rsh: Option<String>,
-        /// rsync on the other side, e.g. /opt/bin/rsync (Synology). Remembered.
+        /// rsync on the other side, e.g. /opt/bin/rsync on some NAS systems. Remembered.
         #[arg(long)]
         rsync_path: Option<String>,
         /// Make the backup identical to data/ (rsync --delete). Lists what it would delete first and
@@ -181,15 +379,29 @@ enum SpaceCommand {
     },
     /// Restore a Chrome import's original files (manifest.json + raw/, decompressed), byte-identical.
     Extract {
-        dir: PathBuf,
-        /// The import, e.g. 2026-11-30T12-24-45 or chrome/2026-11-30T12-24-45.
-        source: String,
-        out: PathBuf,
+        /// [SPACE] SOURCE OUT: SOURCE is the import, e.g. 2026-11-30T12-24-45 or chrome/2026-11-30T12-24-45.
+        #[arg(value_name = "ARG", num_args = 2..=3, required = true)]
+        args: Vec<PathBuf>,
     },
 }
 
 fn user_data(cli: &Cli) -> Result<PathBuf> {
     cli.chrome_dir.clone().or_else(default_chrome_user_data).context("cannot determine Chrome user-data directory; pass --chrome-dir")
+}
+
+/// `[SPACE] REST...`: the first argument is the space when it is one (or when there are more
+/// arguments than `rest` needs); otherwise the default space.
+fn space_and_rest(args: &[PathBuf], rest: std::ops::RangeInclusive<usize>) -> Result<(PathBuf, &[PathBuf])> {
+    let first_is_space = args.len() > *rest.end() || (args.len() > *rest.start() && default_space::is_space(&args[0]));
+    if first_is_space {
+        Ok((default_space::resolve(Some(&args[0]))?, &args[1..]))
+    } else {
+        Ok((default_space::resolve(None)?, args))
+    }
+}
+
+fn open_space(dir: Option<&Path>) -> Result<space::Space> {
+    space::Space::open_synced(&default_space::resolve(dir)?)
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -198,10 +410,11 @@ fn run(cli: Cli) -> Result<()> {
         return server::serve(&space, &server::ServeOptions { port: 8765, tray: true, open_if_running: true });
     };
     match command {
+        Command::Import { out: Some(out), profiles, space: None, what } if what.is_empty() || what == &["chrome"] => import_chrome(user_data(&cli)?, profiles, None, out)?,
+        Command::Import { what, profiles, space, out: _ } => import(&cli, what, profiles, space.as_deref())?,
         Command::ImportSessionBuddy { space, files } => {
-            let sp = space::Space::open_synced(space)?;
-            default_space::remember(space);
-            sp.add_session_buddies(files, |_, id, added, stats| println!("{} {id} {stats}", if added { "added  " } else { "skipped (identical copy already in space)" }))?;
+            let sp = open_space(space.as_deref())?;
+            add_session_buddies(&sp, files)?;
             println!("{:?}", sp.stats()?);
         }
         Command::Space { action } => match action {
@@ -210,9 +423,9 @@ fn run(cli: Cli) -> Result<()> {
                 default_space::remember(dir);
                 println!("created space {}", dir.display());
             }
-            SpaceCommand::Stats { dir } => println!("{:?}", space::Space::open_synced(dir)?.stats()?),
+            SpaceCommand::Stats { dir } => println!("{:?}", open_space(dir.as_deref())?.stats()?),
             SpaceCommand::Reindex { dir, delete_old_cache } => {
-                let sp = space::Space::open(dir)?;
+                let sp = space::Space::open(&default_space::resolve(dir.as_deref())?)?;
                 activity::start(None, sp.root.display().to_string().replace('\\', "/"));
                 let r = sp.reindex_with(*delete_old_cache, |p| {
                     eprintln!("ownurls: {}", p.line());
@@ -222,7 +435,7 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{:?}", r?);
             }
             SpaceCommand::Gc { dir, mark, json } => {
-                let r = space::gc(&space::Space::open_synced(dir)?, *mark)?;
+                let r = space::gc(&open_space(dir.as_deref())?, *mark)?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&r)?);
                 } else {
@@ -234,14 +447,20 @@ fn run(cli: Cli) -> Result<()> {
                 let o = backup::Options { to: to.clone(), rsh: rsh.clone(), rsync_path: rsync_path.clone(), mirror: *mirror, yes: *yes, dry_run: *dry_run };
                 println!("{}", backup::run(&space, &o)?);
             }
-            SpaceCommand::Extract { dir, source, out } => {
-                let sp = space::Space::open(dir)?;
+            SpaceCommand::Extract { args } => {
+                let (dir, rest) = space_and_rest(args, 2..=2)?;
+                let sp = space::Space::open(&dir)?;
+                let (source, out) = (rest[0].to_string_lossy().replace('\\', "/"), &rest[1]);
                 let name = source.trim_start_matches("chrome/");
                 let n = sp.extract_chrome(&sp.chrome_root().join(name), out)?;
                 println!("restored {n} raw files of chrome/{name} into {} (sizes and sha256 checked)", out.display());
             }
-            SpaceCommand::Verify { dir, files } => {
-                let sp = space::Space::open_synced(dir)?;
+            SpaceCommand::Verify { args } => {
+                let (dir, files) = space_and_rest(args, 1..=usize::MAX)?;
+                if files.is_empty() {
+                    anyhow::bail!("name the Session Buddy files to check: ownurls space verify [SPACE] FILE...");
+                }
+                let sp = space::Space::open_synced(&dir)?;
                 let mut all_safe = true;
                 for f in files {
                     let v = sp.verify_session_buddy(f)?;
@@ -267,70 +486,260 @@ fn run(cli: Cli) -> Result<()> {
             let space = default_space::resolve(space.as_deref())?;
             server::serve(&space, &server::ServeOptions { port: *port, tray: !no_tray, open_if_running: false })?
         }
-        Command::ChromeExtension { dir } => {
-            extension::write(dir)?;
-            println!("wrote {}; load it in chrome://extensions (Developer mode -> Load unpacked) in each profile", dir.display());
-        }
-        Command::Import { out, profiles, space } => {
-            let sp = space.as_ref().map(|s| space::Space::open_synced(s)).transpose()?;
-            space.as_deref().map(default_space::remember);
-            let opts = importer::ImportOptions {
-                user_data: user_data(&cli)?,
-                out_root: sp.as_ref().map(|s| s.chrome_root()).unwrap_or(out.clone()),
-                only_profiles: profiles.clone(),
-                keep_page_state: true,
-                decoded_root: sp.as_ref().map(|s| s.decoded_root()),
-            };
-            let snap = importer::run(&opts)?;
-            let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(snap.join("manifest.json"))?)?;
-            for p in manifest["profiles"].as_array().into_iter().flatten() {
-                let s = &p["summary"];
-                println!(
-                    "{:<12} {:<22} open_tabs={} sessions={} closed_files={} bookmarks={} saved_groups={} history_urls={} warnings={} errors={}",
-                    p["profile"]["dir"].as_str().unwrap_or(""),
-                    p["profile"]["name"].as_str().unwrap_or(""),
-                    s["open_tabs"],
-                    s["sessions"].as_array().map_or(0, |a| a.len()),
-                    s["recently_closed"].as_array().map_or(0, |a| a.len()),
-                    s["bookmarks"]["urls"],
-                    s["saved_tab_groups"]["groups"],
-                    s["history"]["urls"],
-                    p["warnings"].as_array().map_or(0, |a| a.len()),
-                    p["errors"].as_array().map_or(0, |a| a.len()),
-                );
-            }
-            println!("snapshot: {}", snap.display());
-            if let Some(sp) = sp {
-                println!("indexed: {} -> {:?}", sp.add_chrome(&snap)?, sp.stats()?);
-            }
-        }
-        Command::Profiles => {
-            let ud = user_data(&cli)?;
-            let ls = std::fs::read(ud.join("Local State")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-            for p in profiles::discover(&ud, ls.as_ref()) {
-                println!(
-                    "{:<14} {:<24} {:<36} on_disk={} in_local_state={}",
-                    p.dir,
-                    p.name.unwrap_or_default(),
-                    p.user_name.unwrap_or_default(),
-                    p.exists_on_disk,
-                    p.listed_in_local_state
-                );
-            }
-        }
-        Command::Decode { file } => {
-            let bytes = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
-            let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let label = file.to_string_lossy();
-            let json = if name.starts_with("Tabs_") || name.contains("Tabs") {
-                serde_json::to_string_pretty(&tab_restore::decode(&label, &bytes, true)?)?
-            } else {
-                serde_json::to_string_pretty(&session::decode(&label, &bytes, true)?)?
-            };
-            println!("{json}");
-        }
+        Command::Advanced { action } => match action {
+            AdvancedCommand::Profiles => list_profiles(&cli)?,
+            AdvancedCommand::Decode { file } => decode_file(file)?,
+            AdvancedCommand::ChromeExtension { dir } => write_extension(dir)?,
+            AdvancedCommand::Snapshot { out, profiles } => import_chrome(user_data(&cli)?, profiles, None, out)?,
+        },
+        Command::ChromeExtension { dir } => write_extension(dir)?,
+        Command::Profiles => list_profiles(&cli)?,
+        Command::Decode { file } => decode_file(file)?,
     }
     Ok(())
+}
+
+/// `import [chrome|FILE|DIR]...`: everything is recognised first, so a wrong argument changes nothing.
+fn import(cli: &Cli, what: &[String], profiles: &[String], space: Option<&Path>) -> Result<()> {
+    let mut chrome: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let mut session_buddy: Vec<PathBuf> = Vec::new();
+    let chrome_word = ["chrome".to_string()];
+    for w in if what.is_empty() { &chrome_word[..] } else { what } {
+        if w == "chrome" {
+            chrome.push((user_data(cli)?, profiles.to_vec()));
+            continue;
+        }
+        match detect::what(Path::new(w))? {
+            detect::Found::SessionBuddy(f) => session_buddy.push(f),
+            detect::Found::SessionBuddyFolder(files) => {
+                eprintln!("ownurls: {w}: {} Session Buddy backups", files.len());
+                session_buddy.extend(files);
+            }
+            detect::Found::ChromeUserData(d) => chrome.push((d, profiles.to_vec())),
+            detect::Found::ChromeProfile(d, p) => chrome.push((d, vec![p])),
+        }
+    }
+    let sp = open_space(space)?;
+    for (user_data, profiles) in chrome {
+        import_chrome(user_data, &profiles, Some(&sp), Path::new("snapshots"))?;
+    }
+    if !session_buddy.is_empty() {
+        add_session_buddies(&sp, &session_buddy)?;
+    }
+    println!("{:?}", sp.stats()?);
+    Ok(())
+}
+
+fn add_session_buddies(sp: &space::Space, files: &[PathBuf]) -> Result<()> {
+    sp.add_session_buddies(files, |_, id, added, stats| println!("{} {id} {stats}", if added { "added  " } else { "skipped (identical copy already in space)" }))
+}
+
+/// Import Chrome into the space, or without one into a snapshot folder under `out`.
+fn import_chrome(user_data: PathBuf, profiles: &[String], sp: Option<&space::Space>, out: &Path) -> Result<()> {
+    let opts = importer::ImportOptions {
+        user_data,
+        out_root: sp.map(|s| s.chrome_root()).unwrap_or(out.to_path_buf()),
+        only_profiles: profiles.to_vec(),
+        keep_page_state: true,
+        decoded_root: sp.map(|s| s.decoded_root()),
+    };
+    let snap = importer::run(&opts)?;
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(snap.join("manifest.json"))?)?;
+    for p in manifest["profiles"].as_array().into_iter().flatten() {
+        let s = &p["summary"];
+        println!(
+            "{:<12} {:<22} open_tabs={} sessions={} closed_files={} bookmarks={} saved_groups={} history_urls={} warnings={} errors={}",
+            p["profile"]["dir"].as_str().unwrap_or(""),
+            p["profile"]["name"].as_str().unwrap_or(""),
+            s["open_tabs"],
+            s["sessions"].as_array().map_or(0, |a| a.len()),
+            s["recently_closed"].as_array().map_or(0, |a| a.len()),
+            s["bookmarks"]["urls"],
+            s["saved_tab_groups"]["groups"],
+            s["history"]["urls"],
+            p["warnings"].as_array().map_or(0, |a| a.len()),
+            p["errors"].as_array().map_or(0, |a| a.len()),
+        );
+    }
+    println!("snapshot: {}", snap.display());
+    if let Some(sp) = sp {
+        println!("indexed: {}", sp.add_chrome(&snap)?);
+    }
+    Ok(())
+}
+
+fn list_profiles(cli: &Cli) -> Result<()> {
+    let ud = user_data(cli)?;
+    let ls = std::fs::read(ud.join("Local State")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    for p in profiles::discover(&ud, ls.as_ref()) {
+        println!(
+            "{:<14} {:<24} {:<36} on_disk={} in_local_state={}",
+            p.dir,
+            p.name.unwrap_or_default(),
+            p.user_name.unwrap_or_default(),
+            p.exists_on_disk,
+            p.listed_in_local_state
+        );
+    }
+    Ok(())
+}
+
+fn decode_file(file: &Path) -> Result<()> {
+    let bytes = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let label = file.to_string_lossy();
+    let json = if name.starts_with("Tabs_") || name.contains("Tabs") {
+        serde_json::to_string_pretty(&tab_restore::decode(&label, &bytes, true)?)?
+    } else {
+        serde_json::to_string_pretty(&session::decode(&label, &bytes, true)?)?
+    };
+    println!("{json}");
+    Ok(())
+}
+
+fn write_extension(dir: &Path) -> Result<()> {
+    extension::write(dir)?;
+    println!("wrote {}; load it in chrome://extensions (Developer mode -> Load unpacked) in each profile", dir.display());
+    Ok(())
+}
+
+/// What a path given to `import` is, recognised by content (not by name).
+mod detect {
+    use anyhow::{bail, Result};
+    use std::io::Read;
+    use std::path::{Path, PathBuf};
+
+    pub enum Found {
+        SessionBuddy(PathBuf),
+        SessionBuddyFolder(Vec<PathBuf>),
+        ChromeUserData(PathBuf),
+        /// The user-data folder and the profile's directory name.
+        ChromeProfile(PathBuf, String),
+    }
+
+    const KNOWN: &str = "ownurls reads: `chrome`; a Session Buddy backup (JSON, \"format\": \"nxs.json...\"); a Chrome user-data folder (has `Local State`); a Chrome profile folder (has `Preferences`, inside a user-data folder); a folder holding Session Buddy backups";
+
+    /// A Session Buddy backup: a JSON object whose `format` is nxs.json..., or (older backups without
+    /// `format`) one that starts with its `collections`. Only the first 4 KB are read.
+    pub fn is_session_buddy(f: &Path) -> bool {
+        let mut head = Vec::with_capacity(4096);
+        if std::fs::File::open(f).and_then(|r| r.take(4096).read_to_end(&mut head)).is_err() {
+            return false;
+        }
+        let t = String::from_utf8_lossy(&head);
+        let t = t.trim_start_matches('\u{feff}').trim_start();
+        if !t.starts_with('{') {
+            return false;
+        }
+        let value_after = |key: &str| t.find(key).map(|i| t[i + key.len()..].trim_start().trim_start_matches(':').trim_start().to_string());
+        match value_after("\"format\"") {
+            Some(v) => v.starts_with("\"nxs.json"),
+            None => value_after("\"collections\"").is_some_and(|v| v.starts_with('[')),
+        }
+    }
+
+    pub fn what(p: &Path) -> Result<Found> {
+        if p.is_file() {
+            if is_session_buddy(p) {
+                return Ok(Found::SessionBuddy(p.to_path_buf()));
+            }
+            bail!("{}: not a file type ownurls knows ({KNOWN})", p.display());
+        }
+        if !p.is_dir() {
+            bail!("{}: no such file or folder", p.display());
+        }
+        if p.join("Local State").is_file() {
+            return Ok(Found::ChromeUserData(p.to_path_buf()));
+        }
+        if p.join("Preferences").is_file() {
+            if let (Some(ud), Some(name)) = (p.parent().filter(|u| u.join("Local State").is_file()), p.file_name()) {
+                return Ok(Found::ChromeProfile(ud.to_path_buf(), name.to_string_lossy().into_owned()));
+            }
+        }
+        let mut files: Vec<PathBuf> = std::fs::read_dir(p)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|f| f.is_file() && f.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")) && is_session_buddy(f))
+            .collect();
+        files.sort();
+        if files.is_empty() {
+            bail!("{}: nothing in this folder that ownurls knows ({KNOWN})", p.display());
+        }
+        Ok(Found::SessionBuddyFolder(files))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn import_recognises_what_it_is_given_by_content() {
+            let dir = crate::testdir::tempdir().unwrap();
+            let d = dir.path();
+            let sb = d.join("backups").join("any-name.json");
+            std::fs::create_dir_all(sb.parent().unwrap()).unwrap();
+            std::fs::write(&sb, r#"{"format":"nxs.json.v2","collections":[]}"#).unwrap();
+            std::fs::write(d.join("backups/old.json"), "\u{feff} { \"collections\" : [ ] }").unwrap();
+            std::fs::write(d.join("backups/other.json"), r#"{"format":"something-else"}"#).unwrap();
+            std::fs::write(d.join("backups/notes.txt"), "{\"format\":\"nxs.json.v2\"}").unwrap();
+            assert!(matches!(what(&sb).unwrap(), Found::SessionBuddy(_)));
+            assert!(what(&d.join("backups/other.json")).is_err(), "unknown JSON");
+            match what(&d.join("backups")).unwrap() {
+                Found::SessionBuddyFolder(f) => assert_eq!(f.len(), 2, "the two backups, not other.json or the .txt: {f:?}"),
+                _ => panic!("a folder of backups"),
+            }
+            let ud = d.join("User Data");
+            std::fs::create_dir_all(ud.join("Profile 3")).unwrap();
+            std::fs::write(ud.join("Local State"), "{}").unwrap();
+            std::fs::write(ud.join("Profile 3/Preferences"), "{}").unwrap();
+            assert!(matches!(what(&ud).unwrap(), Found::ChromeUserData(_)));
+            match what(&ud.join("Profile 3")).unwrap() {
+                Found::ChromeProfile(u, p) => assert_eq!((u, p.as_str()), (ud.clone(), "Profile 3")),
+                _ => panic!("a profile folder"),
+            }
+            let empty = d.join("empty");
+            std::fs::create_dir_all(&empty).unwrap();
+            let e = what(&empty).err().unwrap().to_string();
+            assert!(e.contains("Session Buddy") && e.contains("Local State"), "the error lists what ownurls reads: {e}");
+            assert!(what(&d.join("missing")).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn old_and_new_spellings_parse() {
+        let p = |a: &[&str]| Cli::try_parse_from(std::iter::once("ownurls").chain(a.iter().copied())).map(|c| c.command.is_some());
+        for ok in [
+            &["import"][..],
+            &["import", "chrome", "--profile", "Default"],
+            &["import", "a.json", "b"],
+            &["import", "--space", "s"],
+            &["import-session-buddy", "--space", "s", "a.json"],
+            &["space", "stats"],
+            &["space", "stats", "s"],
+            &["space", "reindex"],
+            &["space", "verify", "a.json"],
+            &["space", "extract", "chrome/x", "out"],
+            &["space", "extract", "s", "chrome/x", "out"],
+            &["advanced", "profiles"],
+            &["advanced", "snapshot", "--out", "x"],
+            &["profiles"],
+            &["decode", "f"],
+        ] {
+            assert!(p(ok).unwrap_or(false), "{ok:?}");
+        }
+        assert!(p(&["space", "extract", "only-one"]).is_err());
+        let help = Cli::command().render_help().to_string();
+        let listed = |c: &str| help.lines().any(|l| l.trim_start().starts_with(&format!("{c} ")));
+        assert!(listed("advanced") && listed("import"), "{help}");
+        for hidden in ["import-session-buddy", "chrome-extension", "profiles", "decode"] {
+            assert!(!listed(hidden), "{hidden} is listed: {help}");
+        }
+    }
 }
 
 /// Git Bash / MSYS spell `E:\x` as `/e/x`; Windows can't open that, and the shell doesn't always
@@ -417,7 +826,7 @@ mod default_space {
         Some(dir.join("ownurls").join("config.json"))
     }
 
-    fn is_space(p: &Path) -> bool {
+    pub fn is_space(p: &Path) -> bool {
         p.join("data").join("space.json").is_file() || p.join("space.json").is_file()
     }
 
@@ -488,7 +897,7 @@ pub mod backup {
         pub to: String,
         /// ssh command for rsync (RSYNC_RSH), e.g. `ssh -p <port> -o BatchMode=yes`.
         pub rsh: Option<String>,
-        /// rsync on the other side, e.g. /opt/bin/rsync on Synology.
+        /// rsync on the other side, e.g. /opt/bin/rsync on some NAS systems.
         pub rsync_path: Option<String>,
         pub last_ok: Option<String>,
     }
@@ -695,7 +1104,7 @@ pub mod backup {
     }
 }
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Default Chrome user-data directory for the current OS.
 pub fn default_chrome_user_data() -> Option<PathBuf> {
@@ -6701,6 +7110,15 @@ fn handle(space_root: &std::path::Path, mut stream: TcpStream) -> Result<()> {
     let q = parse_query(query);
     let get = |k: &str| q.get(k).cloned().unwrap_or_default();
     let num = |k: &str, d: i64| q.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+    if path == "/log" {
+        return Ok(respond(&mut stream, "200 OK", "text/html; charset=utf-8", LOG_PAGE.as_bytes())?);
+    }
+    if path == "/api/log" {
+        let (lines, next) = crate::log::since(num("after", 0).max(0) as u64);
+        let file = crate::log::file().map(|p| p.display().to_string());
+        let body = json!({"lines": lines, "next": next, "file": file, "version": crate::full_version()});
+        return Ok(respond(&mut stream, "200 OK", "application/json", body.to_string().as_bytes())?);
+    }
     let rebuilding = REBUILD.lock().unwrap().clone();
     if let Some(status) = rebuilding {
         return Ok(if path == "/" {
@@ -6956,7 +7374,8 @@ fn rebuild_page(status: &str) -> String {
 <style>body{{font:15px/1.5 system-ui,sans-serif;max-width:46rem;margin:12vh auto;padding:0 16px;color:#1f2328;background:#fbfaf8}}
 @media (prefers-color-scheme:dark){{body{{color:#e6e6e3;background:#16181b}}}}code{{font-size:13px}}</style></head>
 <body><h1>ownurls is rebuilding its index</h1><p>The index is derived from the sources in <code>data/</code>; nothing there is changed.
-This page reloads by itself and shows your data when the rebuild is done.</p><p><code>{esc}</code></p></body></html>"#
+This page reloads by itself and shows your data when the rebuild is done.</p><p><code>{esc}</code></p>
+<p><a href="/log">log</a></p></body></html>"#
     )
 }
 
@@ -6976,8 +7395,13 @@ pub fn serve(space_root: &std::path::Path, opts: &ServeOptions) -> Result<()> {
         }
         Err(e) => return Err(e).with_context(|| format!("listen on 127.0.0.1:{port}")),
     };
+    let log_file = crate::log::to_file();
     println!("ownurls: serving {} at {url}", space_root.display());
     eprintln!("ownurls {}", crate::full_version());
+    match &log_file {
+        Some(f) => eprintln!("ownurls: log in {} and at {url}log", f.display()),
+        None => eprintln!("ownurls: log at {url}log (no log file: no writable state folder)"),
+    }
     let (backup_age, remind) = crate::backup::age(space_root);
     eprintln!("ownurls: {backup_age}");
     #[cfg(windows)]
@@ -7052,6 +7476,35 @@ pub fn serve(space_root: &std::path::Path, opts: &ServeOptions) -> Result<()> {
     Ok(())
 }
 
+/// The log page: follows `/api/log`, also while the index is being rebuilt.
+const LOG_PAGE: &str = r##"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ownurls log</title>
+<style>:root{--bg:#fbfaf8;--fg:#1f2328;--muted:#6b7280;--line:#e5e2dc;--accent:#2f6f5e}
+@media (prefers-color-scheme:dark){:root{--bg:#16181b;--fg:#e6e6e3;--muted:#9aa0a6;--line:#2c3035;--accent:#7cc4ad}}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}
+header{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}
+h1{font-size:16px;margin:0}a{color:var(--accent)}.m{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+pre{margin:0;padding:10px 16px;font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}</style></head>
+<body><header><h1>ownurls log</h1><a href="/">back to ownurls</a><label class="m"><input type="checkbox" id="follow" checked> follow</label><span class="m" id="file"></span></header>
+<pre id="log"></pre>
+<script>
+let after=0;const pre=document.getElementById('log'),info=document.getElementById('file');
+async function tick(){
+  try{
+    const j=await (await fetch('/api/log?after='+after)).json();
+    if(j.next<=after){pre.textContent='';after=0}  // ownurls restarted
+    info.textContent=(j.file?'file: '+j.file+' · ':'')+'version '+j.version;
+    if(j.lines.length){
+      pre.append(document.createTextNode(j.lines.map(l=>l[1]).join('\n')+'\n'));
+      after=j.lines[j.lines.length-1][0];
+      if(document.getElementById('follow').checked)window.scrollTo(0,document.body.scrollHeight);
+    }
+  }catch(e){info.textContent='ownurls is not answering (stopped?)'}
+  setTimeout(tick,1500);
+}
+tick();
+</script></body></html>"##;
+
 const PAGE: &str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ownurls</title>
@@ -7085,7 +7538,8 @@ nav button.on{color:var(--fg);background:var(--chip)}input,select{font:inherit;p
 <span id="treeCtl"><select id="mode" title="Filter hides non-matching nodes; Find keeps the tree and steps through matches"><option value="filter">filter tree</option><option value="find">find in tree</option></select>
 <button class=b id="prevM" title="previous match">‹</button><span id="mpos" class=m></span><button class=b id="nextM" title="next match (Enter)">›</button></span>
 <select id="src"><option value="">all sources</option><option value="chrome">chrome</option><option value="session-buddy">session-buddy</option></select>
-<select id="sort"><option value="rel">relevance</option><option value="time">newest</option></select></header>
+<select id="sort"><option value="rel">relevance</option><option value="time">newest</option></select>
+<a href="/log" target="_blank" class="m" title="what ownurls printed: index progress, errors">log</a></header>
 <div class="chips" id="chips"></div>
 <main><section id="list"></section><section id="detail"><div class="empty">Select a result or a moment.</div></section></main>
 <script>
@@ -7342,6 +7796,8 @@ mod tray {
     const TPM_RIGHTBUTTON: u32 = 2;
     const ID_OPEN: usize = 1;
     const ID_QUIT: usize = 2;
+    const ID_LOG: usize = 3;
+    const ID_LOG_DIR: usize = 4;
 
     struct State {
         url: Option<String>,
@@ -7495,6 +7951,10 @@ mod tray {
             let m = CreatePopupMenu();
             if let Some(url) = &st.url {
                 AppendMenuW(m, MF_STRING, ID_OPEN, wide(&format!("Open {url}")).as_ptr());
+                AppendMenuW(m, MF_STRING, ID_LOG, wide("Show log").as_ptr());
+            }
+            if let Some(d) = crate::log::dir().filter(|d| d.is_dir()) {
+                AppendMenuW(m, MF_STRING, ID_LOG_DIR, wide(&format!("Open log folder {}", d.display())).as_ptr());
             }
             let s = status_text();
             if !s.is_empty() {
@@ -7536,6 +7996,16 @@ mod tray {
                 ID_OPEN => {
                     if let Some(u) = &st.url {
                         open_url(u)
+                    }
+                }
+                ID_LOG => {
+                    if let Some(u) = &st.url {
+                        open_url(&format!("{u}log"))
+                    }
+                }
+                ID_LOG_DIR => {
+                    if let Some(d) = crate::log::dir() {
+                        open_url(&d.to_string_lossy())
                     }
                 }
                 ID_QUIT => {

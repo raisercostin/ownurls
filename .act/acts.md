@@ -1,7 +1,9 @@
 # Acts
 
 - [ ] `act01` Lossless Chrome browser-state import in Rust #status/open
-  - [ ] `act45` Run ownurls without arguments: serve the default space, with a Windows tray icon as acknowledgement #status/open
+  - [x] `act48` CLI: default space everywhere, import chrome or <file|dir> by content, advanced for tools #status/closed
+  - [ ] `act47` Log in the web page and a log file, for ownurls started from a shortcut or at login #status/open
+  - [x] `act45` Run ownurls without arguments: serve the default space, with a Windows tray icon as acknowledgement #status/closed
   - [ ] `act44` Prepare ownurls for a public release: no personal servers, paths or private context #status/open
   - [ ] `act43` Check the user's own Tab Tracker (vaultmark) and Session Voyeur extensions as sources or helpers #status/open
   - [x] `act42` Back up and resync a space safely: XDG-style data/cache split inside the space #status/closed
@@ -267,11 +269,21 @@
 ### act45
 - 2026-11-29T18:07:37+02 #actor/actor01 created title="Run ownurls without arguments: serve the default space, with a Windows tray icon as acknowledgement"
 - 2026-11-29T18:07:37+02 #actor/actor01 moved parent="act01"
+- 2026-11-30T20:52:49+02 #actor/actor01 closed reason="Done: ownurls alone serves the default space; tray icon, balloon, Open, Quit, index progress, backup line and full version used through 2026-11-30 (commits a623775, 0660e77); a second start opens the browser; 37 tests pass."
 
 ### act46
 - 2026-11-30T16:49:08+02 #actor/actor01 created title="Keep raw Chrome files as a readable raw/**.zst tree per import instead of blobs"
 - 2026-11-30T16:49:08+02 #actor/actor01 moved parent="act38"
 - 2026-11-30T16:55:24+02 #actor/actor01 closed reason="Real space converted: 823 raw files back in per-import raw/**.zst (208 MB), data/blobs removed, every import extracted with sha256 checked, reindex 43 sources / 5,163 moments / 117,754 items; commit 1556f67"
+
+### act47
+- 2026-11-30T21:12:01+02 #actor/actor01 created title="Log in the web page and a log file, for ownurls started from a shortcut or at login"
+- 2026-11-30T21:12:01+02 #actor/actor01 moved parent="act01"
+
+### act48
+- 2026-11-30T21:12:01+02 #actor/actor01 created title="CLI: default space everywhere, import chrome or <file|dir> by content, advanced for tools"
+- 2026-11-30T21:12:01+02 #actor/actor01 moved parent="act01"
+- 2026-11-30T21:16:45+02 #actor/actor01 closed reason="Done: import chrome | <file|dir> recognised by content (tests: import_recognises_what_it_is_given_by_content), optional space on all space commands (space stats / verify FILE ran on the default space: 43 sources, 5163 moments, 117754 items; SAFE TO DELETE), advanced profiles|decode|chrome-extension|snapshot, old spellings parse (old_and_new_spellings_parse); 40 tests pass."
 
 ## Graph
 
@@ -317,6 +329,8 @@
 | `contains` | `act01` | `act43` |
 | `contains` | `act01` | `act44` |
 | `contains` | `act01` | `act45` |
+| `contains` | `act01` | `act47` |
+| `contains` | `act01` | `act48` |
 | `contains` | `act17` | `act18` |
 | `contains` | `act17` | `act19` |
 | `contains` | `act17` | `act20` |
@@ -371,6 +385,8 @@ flowchart LR
   act44["act44 Prepare ownurls for a public release: no personal servers, paths or private context"]
   act45["act45 Run ownurls without arguments: serve the default space, with a Windows tray icon as acknowledgement"]
   act46["act46 Keep raw Chrome files as a readable raw/**.zst tree per import instead of blobs"]
+  act47["act47 Log in the web page and a log file, for ownurls started from a shortcut or at login"]
+  act48["act48 CLI: default space everywhere, import chrome or <file|dir> by content, advanced for tools"]
   act01 -->|contains| act02
   act01 -->|contains| act03
   act01 -->|contains| act04
@@ -411,6 +427,8 @@ flowchart LR
   act01 -->|contains| act43
   act01 -->|contains| act44
   act01 -->|contains| act45
+  act01 -->|contains| act47
+  act01 -->|contains| act48
   act17 -->|contains| act18
   act17 -->|contains| act19
   act17 -->|contains| act20
