@@ -9,7 +9,56 @@
 const VERSION: &str = "0.1.0";
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+
+/// The full version, `0.1.0-<commit date>.<count>.<branch>.g<commit>.h<source hash>`: set at compile
+/// time by rbang (SCRIPT_VERSION); for a scoopix install, the version folder the exe runs from
+/// (`~/.scoopix/apps/ownurls/<version>/bin/ownurls.exe`); otherwise VERSION-dev and the build time.
+fn full_version() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        if let Some(v) = option_env!("SCRIPT_VERSION") {
+            return v.to_string();
+        }
+        let exe = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok());
+        let parts: Vec<String> = exe.iter().flat_map(|e| e.components()).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        if let Some(i) = parts.iter().position(|p| p == ".scoopix") {
+            if parts.get(i + 1).map(String::as_str) == Some("apps") && parts.get(i + 4).map(String::as_str) == Some("bin") {
+                if let Some(v) = parts.get(i + 3) {
+                    return v.clone();
+                }
+            }
+        }
+        let built = exe.and_then(|e| e.metadata().ok()).and_then(|m| m.modified().ok()).map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M").to_string());
+        match built {
+            Some(t) => format!("{VERSION}-dev, built {t}"),
+            None => format!("{VERSION}-dev"),
+        }
+    })
+}
+
+/// Long-running work shows itself: on Windows a tray icon whose tooltip and menu carry the status.
+pub mod activity {
+    /// Show the icon (no-op elsewhere). `url` is what Open and a double-click open, when there is one.
+    pub fn start(url: Option<String>, space: String) {
+        #[cfg(windows)]
+        crate::tray::spawn(url, space);
+        #[cfg(not(windows))]
+        let _ = (url, space);
+    }
+
+    pub fn status(s: &str) {
+        #[cfg(windows)]
+        crate::tray::status(s);
+        #[cfg(not(windows))]
+        let _ = s;
+    }
+
+    pub fn stop() {
+        #[cfg(windows)]
+        crate::tray::remove();
+    }
+}
 
 
 /// Lossless import of Chrome profiles, windows, tab groups, tabs (with back/forward history),
@@ -136,7 +185,13 @@ fn run(cli: Cli) -> Result<()> {
             SpaceCommand::Stats { dir } => println!("{:?}", space::Space::open_synced(dir)?.stats()?),
             SpaceCommand::Reindex { dir, delete_old_cache } => {
                 let sp = space::Space::open(dir)?;
-                println!("{:?}", sp.reindex_with(*delete_old_cache, |p| eprintln!("ownurls: {}", p.line()))?);
+                activity::start(None, sp.root.display().to_string().replace('\\', "/"));
+                let r = sp.reindex_with(*delete_old_cache, |p| {
+                    eprintln!("ownurls: {}", p.line());
+                    activity::status(&p.short());
+                });
+                activity::stop();
+                println!("{:?}", r?);
             }
             SpaceCommand::Gc { dir, mark, json } => {
                 let r = space::gc(&space::Space::open_synced(dir)?, *mark)?;
@@ -299,7 +354,8 @@ mod msys_tests {
 }
 
 fn main() {
-    let cli = Cli::parse_from(std::env::args().map(msys_path));
+    let matches = Cli::command().version(full_version()).get_matches_from(std::env::args().map(msys_path));
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     // Double-clicked in Explorer: Windows opened a console just for us. Release it; the tray is the UI.
     #[cfg(windows)]
     let no_console = cli.command.is_none() && tray::release_own_console();
@@ -2855,7 +2911,10 @@ pub fn decode_profile(raw: &Path, decoded: &Path, dir: &str, profile: &Value, co
     // 5. Saved / closed tab groups.
     let ldb = format!("{dir}/Sync Data/LevelDB");
     if !copied(&ldb).is_empty() {
-        let scratch = std::env::temp_dir().join(format!("ownurls-ldb-{}-{}", std::process::id(), dir.replace(' ', "_")));
+        // Unique per decode: several imports may decode the same profile at once.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let scratch = std::env::temp_dir().join(format!("ownurls-ldb-{}-{n}-{}", std::process::id(), dir.replace(' ', "_")));
         let _ = fs::remove_dir_all(&scratch);
         match saved_groups::read_leveldb(&raw.join(&ldb), &scratch) {
             Ok(entries) => {
@@ -3062,6 +3121,10 @@ pub struct Progress {
     pub total: usize,
     pub current: String,
     pub started: std::time::Instant,
+    /// Size of the steps done and of all steps (bytes on disk of each source): the estimate weighs
+    /// a big Chrome import more than a small Session Buddy file. 0 total: count steps instead.
+    pub done_bytes: u64,
+    pub total_bytes: u64,
 }
 
 impl Progress {
@@ -3079,9 +3142,30 @@ impl Progress {
         let left = if self.done == 0 {
             "estimating the time left after the first source".to_string()
         } else {
-            format!("about {} left", fmt_secs(elapsed * (self.total - self.done) as u64 / self.done as u64))
+            let left = if self.total_bytes > 0 && self.done_bytes > 0 {
+                elapsed as f64 * (self.total_bytes - self.done_bytes) as f64 / self.done_bytes as f64
+            } else {
+                elapsed as f64 * (self.total - self.done) as f64 / self.done as f64
+            };
+            format!("about {} left", fmt_secs(left as u64))
         };
         format!("rebuilding the index {}/{}: {}; {} so far, {left}", self.done + 1, self.total, self.current, fmt_secs(elapsed))
+    }
+}
+
+impl Progress {
+    /// The same for a tray tooltip (127 characters): the estimate first, the long source name last.
+    pub fn short(&self) -> String {
+        let elapsed = self.started.elapsed().as_secs();
+        if self.finished() {
+            return format!("index rebuilt in {}", fmt_secs(elapsed));
+        }
+        let left = if self.total_bytes > 0 && self.done_bytes > 0 {
+            format!("about {} left", fmt_secs((elapsed as f64 * (self.total_bytes - self.done_bytes) as f64 / self.done_bytes as f64) as u64))
+        } else {
+            "estimating".to_string()
+        };
+        format!("indexing {}/{}, {left} · {}", self.done + 1, self.total, self.current)
     }
 }
 
@@ -3476,7 +3560,13 @@ impl Space {
         let s = Space::open(root)?;
         if let Some(why) = s.index_out_of_date()? {
             eprintln!("ownurls: rebuilding the index from data/: {why}");
-            let stats = s.reindex_with(false, |p| eprintln!("ownurls: {}", p.line()))?;
+            crate::activity::start(None, s.root.display().to_string().replace('\\', "/"));
+            let stats = s.reindex_with(false, |p| {
+                eprintln!("ownurls: {}", p.line());
+                crate::activity::status(&p.short());
+            });
+            crate::activity::stop();
+            let stats = stats?;
             eprintln!("ownurls: index ready: {stats:?}");
         }
         Ok(s)
@@ -3529,20 +3619,63 @@ impl Space {
     fn rebuild_index(&self, progress: &mut impl FnMut(&Progress)) -> Result<Stats> {
         let mut c = self.connect()?;
         let sources = self.source_dirs();
-        let mut p = Progress { done: 0, total: sources.len() + 1, current: String::new(), started: std::time::Instant::now() };
-        for (id, d) in &sources {
-            p.current = id.clone();
-            progress(&p);
-            if id.starts_with("chrome/") {
-                index_chrome(&mut c, id, &self.decoded(d)?)?;
-            } else {
-                index_sb(&mut c, id, d)?;
+        let sizes: Vec<u64> = sources.iter().map(|(_, d)| dir_bytes(d).max(1)).collect();
+        // The url summary at the end costs about as much as an average source.
+        let summary = sizes.iter().sum::<u64>() / sizes.len().max(1) as u64;
+        let mut p = Progress { done: 0, total: sources.len() + 1, current: String::new(), started: std::time::Instant::now(), done_bytes: 0, total_bytes: sizes.iter().sum::<u64>() + summary };
+        // Decoding a Chrome import from raw/ is the slow part and independent per import: a worker
+        // decodes them ahead, while the index is filled in source order (the first source holding
+        // a record is its base, so the order matters).
+        let chrome: Vec<(usize, &PathBuf)> = sources.iter().enumerate().filter(|(_, (id, _))| id.starts_with("chrome/")).map(|(i, (_, d))| (i, d)).collect();
+        // One worker: on a spinning disk several decodes at once thrash (measured: 6 at once was
+        // slower than one after another); one ahead overlaps decoding with indexing.
+        let workers = 1;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| -> Result<()> {
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<PathBuf>)>();
+            for _ in 0..workers {
+                let (tx, next, chrome) = (tx.clone(), &next, &chrome);
+                scope.spawn(move || {
+                    while let Some((i, d)) = chrome.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) {
+                        if tx.send((*i, self.decoded(d))).is_err() {
+                            return; // indexing stopped
+                        }
+                    }
+                });
             }
-            p.done += 1;
-        }
+            drop(tx);
+            let mut ready: HashMap<usize, Result<PathBuf>> = HashMap::new();
+            for (i, (id, d)) in sources.iter().enumerate() {
+                p.current = id.clone();
+                progress(&p);
+                let t = std::time::Instant::now();
+                let count = |c: &Connection| -> (i64, i64) { (c.query_row("SELECT count(*) FROM moments", [], |r| r.get(0)).unwrap_or(0), c.query_row("SELECT count(*) FROM items", [], |r| r.get(0)).unwrap_or(0)) };
+                let before = count(&c);
+                let mut waited = 0.0;
+                if id.starts_with("chrome/") {
+                    while !ready.contains_key(&i) {
+                        let (j, r) = rx.recv().map_err(|_| anyhow::anyhow!("decoding {id} stopped"))?;
+                        ready.insert(j, r);
+                    }
+                    waited = t.elapsed().as_secs_f64();
+                    let dec = ready.remove(&i).unwrap()?;
+                    index_chrome(&mut c, id, &dec)?;
+                } else {
+                    index_sb(&mut c, id, d)?;
+                }
+                let after = count(&c);
+                let wait = if waited >= 0.1 { format!(" (waited {waited:.1}s for its decode)") } else { String::new() };
+                eprintln!("ownurls:   indexed {id} ({:.1} MB) in {:.1}s{wait}: +{} moments, +{} items", sizes[i] as f64 / 1e6, t.elapsed().as_secs_f64(), after.0 - before.0, after.1 - before.1);
+                p.done += 1;
+                p.done_bytes += sizes[i];
+            }
+            Ok(())
+        })?;
         p.current = "summary of urls (first/last seen)".into();
         progress(&p);
+        let t = std::time::Instant::now();
         rebuild_seen(&mut c)?;
+        eprintln!("ownurls:   summary of urls in {:.1}s", t.elapsed().as_secs_f64());
         p.done += 1;
         p.current.clear();
         progress(&p);
@@ -4590,14 +4723,18 @@ impl Space {
         let _ = fs::remove_dir_all(out);
         let manifest = read_json(&src.join("manifest.json")).with_context(|| format!("read {}/manifest.json", src.display()))?;
         let tmp = self.cache_dir().join("tmp").join(format!("raw-{}-{}", src.file_name().unwrap().to_string_lossy(), std::process::id()));
+        let name = src.file_name().unwrap().to_string_lossy().into_owned();
         let all_plain = self.raw_entries(src)?.iter().all(|e| matches!(e.at, RawAt::Plain(_)));
+        let t = std::time::Instant::now();
         let raw = if all_plain {
             src.join("raw")
         } else {
             let _ = fs::remove_dir_all(&tmp);
             self.extract_chrome(src, &tmp)?;
+            eprintln!("ownurls:   chrome/{name}: raw/ {:.0} MB decompressed in {:.1}s", dir_bytes(&tmp) as f64 / 1e6, t.elapsed().as_secs_f64());
             tmp.join("raw")
         };
+        let t = std::time::Instant::now();
         let mut report = Vec::new();
         for p in manifest["profiles"].as_array().into_iter().flatten() {
             let dir = p["profile"]["dir"].as_str().unwrap_or_default();
@@ -4606,6 +4743,7 @@ impl Space {
             report.push(json!({"profile": dir, "summary": d.summary, "errors": d.errors}));
         }
         let _ = fs::remove_dir_all(&tmp);
+        eprintln!("ownurls:   chrome/{name}: decoded to {:.0} MB of JSON in {:.1}s", dir_bytes(out) as f64 / 1e6, t.elapsed().as_secs_f64());
         fs::copy(src.join("manifest.json"), out.join("manifest.json"))?;
         fs::write(out.join("decode_report.json"), serde_json::to_vec_pretty(&report)?)?;
         fs::write(out.join(".complete"), b"")?;
@@ -6536,9 +6674,9 @@ pub fn serve(space_root: &std::path::Path, opts: &ServeOptions) -> Result<()> {
         Err(e) => return Err(e).with_context(|| format!("listen on 127.0.0.1:{port}")),
     };
     println!("ownurls: serving {} at {url}", space_root.display());
-    #[cfg(windows)]
+    eprintln!("ownurls {}", crate::full_version());
     if opts.tray {
-        crate::tray::spawn(url.clone(), space_root.display().to_string().replace('\\', "/"));
+        crate::activity::start(Some(url.clone()), space_root.display().to_string().replace('\\', "/"));
     }
     // A missing or stale index (the cache is derived) is rebuilt from data/ in the background; until
     // it is ready the page shows the progress and the API answers 503.
@@ -6556,12 +6694,14 @@ pub fn serve(space_root: &std::path::Path, opts: &ServeOptions) -> Result<()> {
             let r = Space::open(&root).and_then(|s| {
                 s.reindex_with(false, |p| {
                     eprintln!("ownurls: {}", p.line());
+                    crate::activity::status(&p.short());
                     *REBUILD.lock().unwrap() = Some(p.line());
                 })
             });
             match r {
                 Ok(stats) => {
                     eprintln!("ownurls: index ready: {stats:?}; the data is at http://127.0.0.1:{port}/");
+                    crate::activity::status(&format!("index ready: {} sources, {} moments, {} items", stats.sources, stats.moments, stats.items));
                     #[cfg(windows)]
                     if tray_on {
                         crate::tray::balloon("ownurls index ready", &format!("{} sources, {} moments: http://127.0.0.1:{port}/", stats.sources, stats.moments));
@@ -6570,6 +6710,7 @@ pub fn serve(space_root: &std::path::Path, opts: &ServeOptions) -> Result<()> {
                 }
                 Err(e) => {
                     eprintln!("ownurls: rebuilding the index failed: {e:#}");
+                    crate::activity::status(&format!("index rebuild FAILED: {e:#}"));
                     *REBUILD.lock().unwrap() = Some(format!("FAILED: {e:#}. Fix it and restart ownurls, or run `ownurls space reindex`."));
                     return;
                 }
@@ -6892,13 +7033,26 @@ mod tray {
     const ID_QUIT: usize = 2;
 
     struct State {
-        url: String,
+        url: Option<String>,
         space: String,
         icon: usize,
         taskbar_created: u32,
     }
     static STATE: OnceLock<State> = OnceLock::new();
     static HWND: AtomicUsize = AtomicUsize::new(0);
+    /// What ownurls is doing now (index progress, ready, failed): tooltip and menu.
+    static STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+    fn status_text() -> String {
+        STATUS.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    fn tip(st: &State) -> String {
+        let s = status_text();
+        let what = if s.is_empty() { st.url.clone().unwrap_or_else(|| st.space.clone()) } else { s };
+        // The tooltip holds 127 characters.
+        format!("ownurls: {what}").chars().take(127).collect()
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
@@ -6957,10 +7111,10 @@ mod tray {
         d.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP | if balloon { NIF_INFO } else { 0 };
         d.callback_message = WM_TRAY;
         d.icon = st.icon as Handle;
-        fill(&mut d.tip, &format!("ownurls: {} at {}", st.space, st.url));
+        fill(&mut d.tip, &tip(st));
         if balloon {
-            fill(&mut d.info_title, "ownurls is running");
-            fill(&mut d.info, &format!("{}\n{}", st.url, st.space));
+            fill(&mut d.info_title, if st.url.is_some() { "ownurls is running" } else { "ownurls is working" });
+            fill(&mut d.info, &format!("{}\n{}", st.url.as_deref().unwrap_or(&status_text()), st.space));
             d.info_flags = NIIF_INFO;
         }
         if unsafe { Shell_NotifyIconW(op, &d) } == 0 && op == NIM_ADD {
@@ -6985,6 +7139,30 @@ mod tray {
         unsafe { Shell_NotifyIconW(1, &d) }; // NIM_MODIFY
     }
 
+    /// Show `s` in the tooltip and the menu (any thread; before the icon exists it is kept for it).
+    pub fn status(s: &str) {
+        if let Ok(mut g) = STATUS.lock() {
+            *g = s.to_string();
+        }
+        let h = HWND.load(Ordering::SeqCst);
+        let Some(st) = STATE.get() else { return };
+        if h == 0 {
+            return;
+        }
+        let mut d: NotifyIconDataW = unsafe { std::mem::zeroed() };
+        d.size = size_of::<NotifyIconDataW>() as u32;
+        d.hwnd = h as Handle;
+        d.id = 1;
+        d.flags = NIF_TIP;
+        fill(&mut d.tip, &tip(st));
+        unsafe { Shell_NotifyIconW(1, &d) }; // NIM_MODIFY
+    }
+
+    /// Take the icon away (end of a command line run).
+    pub fn remove() {
+        remove_icon();
+    }
+
     fn remove_icon() {
         let h = HWND.swap(0, Ordering::SeqCst);
         if h != 0 {
@@ -6995,11 +7173,20 @@ mod tray {
     unsafe fn menu(hwnd: Handle, st: &State) {
         unsafe {
             let m = CreatePopupMenu();
-            AppendMenuW(m, MF_STRING, ID_OPEN, wide(&format!("Open {}", st.url)).as_ptr());
+            if let Some(url) = &st.url {
+                AppendMenuW(m, MF_STRING, ID_OPEN, wide(&format!("Open {url}")).as_ptr());
+            }
+            let s = status_text();
+            if !s.is_empty() {
+                AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&s).as_ptr());
+            }
             AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&format!("Space: {}", st.space)).as_ptr());
+            AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&format!("Version: {}", crate::full_version())).as_ptr());
             AppendMenuW(m, MF_SEPARATOR, 0, null());
             AppendMenuW(m, MF_STRING, ID_QUIT, wide("Quit ownurls").as_ptr());
-            SetMenuDefaultItem(m, ID_OPEN as u32, 0);
+            if st.url.is_some() {
+                SetMenuDefaultItem(m, ID_OPEN as u32, 0);
+            }
             let mut p = Point::default();
             GetCursorPos(&mut p);
             SetForegroundWindow(hwnd); // otherwise the menu stays open when clicking elsewhere
@@ -7013,12 +7200,20 @@ mod tray {
         let Some(st) = STATE.get() else { return unsafe { DefWindowProcW(hwnd, msg, w, l) } };
         match msg {
             WM_TRAY => match l as u32 & 0xffff {
-                WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => open_url(&st.url),
+                WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => {
+                    if let Some(u) = &st.url {
+                        open_url(u)
+                    }
+                }
                 WM_RBUTTONUP | WM_CONTEXTMENU => unsafe { menu(hwnd, st) },
                 _ => {}
             },
             WM_COMMAND => match w & 0xffff {
-                ID_OPEN => open_url(&st.url),
+                ID_OPEN => {
+                    if let Some(u) = &st.url {
+                        open_url(u)
+                    }
+                }
                 ID_QUIT => {
                     remove_icon();
                     std::process::exit(0);
@@ -7037,8 +7232,9 @@ mod tray {
         0
     }
 
-    /// Show the icon and a "running" balloon; runs its own message loop on a background thread.
-    pub fn spawn(url: String, space: String) {
+    /// Show the icon and a balloon; runs its own message loop on a background thread. `url` is what
+    /// Open and a double-click open (none for command line work such as `space reindex`).
+    pub fn spawn(url: Option<String>, space: String) {
         std::thread::spawn(move || unsafe {
             let inst = GetModuleHandleW(null());
             let class = wide("ownurls_tray");
