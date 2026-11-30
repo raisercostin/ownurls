@@ -39,7 +39,7 @@ rbang ownurls.rs import --space E:/home/me/ownurls-space                       #
 rbang ownurls.rs import-session-buddy --space E:/home/me/ownurls-space E:/home/me/Downloads/*session-buddy*.json
 rbang ownurls.rs space verify E:/home/me/ownurls-space E:/home/me/Downloads/*session-buddy*.json
 rbang ownurls.rs serve --space E:/home/me/ownurls-space                        # http://127.0.0.1:8765/
-rbang ownurls.rs space reindex E:/home/me/ownurls-space                        # rebuild index.sqlite from sources/
+rbang ownurls.rs space reindex E:/home/me/ownurls-space                        # rebuild cache/ from data/
 rbang ownurls.rs space gc --mark E:/home/me/ownurls-space                      # record duplicates only
 rbang ownurls.rs space gc E:/home/me/ownurls-space                             # also hard-link identical files, compress sources
 ```
@@ -67,7 +67,11 @@ message box.
 When `cache/` is missing, or the index doesn't hold exactly the sources in `data/`, ownurls rebuilds
 it from `data/` by itself. Commands rebuild first; `serve` listens at once, logs each source with the
 time so far and an estimate of the time left, shows that progress at the URL (the API answers 503),
-and logs "index ready" (plus a tray balloon) when the data is there. About 5 minutes for 43 sources.
+and logs "index ready" (plus a tray balloon) when the data is there. About 8 minutes for 43 sources.
+
+A rebuild never deletes the old cache first: it renames `cache/` to `cache-<time>-todelete` next to
+it and logs that name. Delete it once you're happy with the new index; it is derived data.
+`space reindex --delete-old-cache` deletes it for you, only after the rebuild succeeded.
 
 `data/` only grows: imports add new folders, and only `space gc` rewrites files (hard links,
 compression). Copy it at any time except while gc runs. The server and imports can keep running.

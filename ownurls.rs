@@ -81,8 +81,14 @@ enum SpaceCommand {
     },
     /// Show counts of sources, moments and items.
     Stats { dir: PathBuf },
-    /// Rebuild index.sqlite from sources/ (the index is derived; sources are the truth).
-    Reindex { dir: PathBuf },
+    /// Rebuild the index from data/ in a fresh cache/. The old cache/ is renamed to
+    /// cache-<time>-todelete and kept, so nothing is lost if the rebuild fails.
+    Reindex {
+        dir: PathBuf,
+        /// Delete the old cache after the rebuild succeeds (never before, never on failure).
+        #[arg(long)]
+        delete_old_cache: bool,
+    },
     /// Share storage between byte-identical source files (hard links); content is not changed.
     /// Prints per source what it holds itself (base) and what was identical elsewhere (mirror).
     Gc {
@@ -128,7 +134,10 @@ fn run(cli: Cli) -> Result<()> {
                 println!("created space {}", dir.display());
             }
             SpaceCommand::Stats { dir } => println!("{:?}", space::Space::open_synced(dir)?.stats()?),
-            SpaceCommand::Reindex { dir } => println!("{:?}", space::Space::open(dir)?.reindex()?),
+            SpaceCommand::Reindex { dir, delete_old_cache } => {
+                let sp = space::Space::open(dir)?;
+                println!("{:?}", sp.reindex_with(*delete_old_cache, |p| eprintln!("ownurls: {}", p.line()))?);
+            }
             SpaceCommand::Gc { dir, mark, json } => {
                 let r = space::gc(&space::Space::open_synced(dir)?, *mark)?;
                 if *json {
@@ -3467,25 +3476,57 @@ impl Space {
         let s = Space::open(root)?;
         if let Some(why) = s.index_out_of_date()? {
             eprintln!("ownurls: rebuilding the index from data/: {why}");
-            let stats = s.reindex_with(|p| eprintln!("ownurls: {}", p.line()))?;
+            let stats = s.reindex_with(false, |p| eprintln!("ownurls: {}", p.line()))?;
             eprintln!("ownurls: index ready: {stats:?}");
         }
         Ok(s)
     }
 
-    /// Drop the index and rebuild it from `sources/`.
+    /// Rebuild the index from data/ into a fresh cache/, keeping the old one aside (see `reindex_with`).
     pub fn reindex(&self) -> Result<Stats> {
-        self.reindex_with(|p| eprintln!("ownurls: {}", p.line()))
+        self.reindex_with(false, |p| eprintln!("ownurls: {}", p.line()))
     }
 
-    /// Rebuild the index from data/, reporting each step (one per source, then the url summary).
-    pub fn reindex_with(&self, mut progress: impl FnMut(&Progress)) -> Result<Stats> {
-        for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
-            let f = self.cache_dir().join(name);
-            if f.exists() {
-                fs::remove_file(&f).with_context(|| format!("remove {} to rebuild it (is another ownurls serve running? stop it first)", f.display()))?;
-            }
+    /// Rename cache/ to `cache-<now>-todelete` (nothing derived is deleted before the new cache is
+    /// built). Returns the new name, or None when there was no cache.
+    fn set_cache_aside(&self) -> Result<Option<PathBuf>> {
+        let cache = self.cache_dir();
+        if !cache.exists() {
+            return Ok(None);
         }
+        let stamp = chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
+        let mut old = self.root.join(format!("cache-{stamp}-todelete"));
+        let mut n = 2;
+        while old.exists() {
+            old = self.root.join(format!("cache-{stamp}-{n}-todelete"));
+            n += 1;
+        }
+        fs::rename(&cache, &old).with_context(|| format!("rename {} to {} before rebuilding (is another ownurls serve running? stop it first)", cache.display(), old.display()))?;
+        Ok(Some(old))
+    }
+
+    /// Rebuild the index from data/ in a fresh cache/, reporting each step (one per source, then the
+    /// url summary). The previous cache/ is renamed to `cache-<now>-todelete` first; it is deleted
+    /// after a successful rebuild when `delete_old` is set, otherwise kept and named in the log.
+    pub fn reindex_with(&self, delete_old: bool, mut progress: impl FnMut(&Progress)) -> Result<Stats> {
+        let old = self.set_cache_aside()?;
+        if let Some(o) = &old {
+            eprintln!("ownurls: previous cache moved to {}", o.display());
+        }
+        let stats = self.rebuild_index(&mut progress);
+        match (&stats, &old) {
+            (Ok(_), Some(o)) if delete_old => match fs::remove_dir_all(o) {
+                Ok(()) => eprintln!("ownurls: deleted the previous cache {}", o.display()),
+                Err(e) => eprintln!("ownurls: could not delete the previous cache {}: {e}; delete it by hand", o.display()),
+            },
+            (Ok(_), Some(o)) => eprintln!("ownurls: the previous cache is kept at {}; it is derived data, delete it when you like (or use --delete-old-cache next time)", o.display()),
+            (Err(_), Some(o)) => eprintln!("ownurls: rebuild failed; the previous cache is untouched at {}", o.display()),
+            _ => {}
+        }
+        stats
+    }
+
+    fn rebuild_index(&self, progress: &mut impl FnMut(&Progress)) -> Result<Stats> {
         let mut c = self.connect()?;
         let sources = self.source_dirs();
         let mut p = Progress { done: 0, total: sources.len() + 1, current: String::new(), started: std::time::Instant::now() };
@@ -5658,6 +5699,25 @@ mod tests {
     }
 
     #[test]
+    fn reindex_keeps_the_old_cache_aside_unless_asked_to_delete_it_after_success() {
+        let dir = crate::testdir::tempdir().unwrap();
+        let space = Space::create(&dir.path().join("sp"), None).unwrap();
+        let a = fake_chrome_import(&space, "2026-11-30T10-00-00", &bookmarks_with("https://a.example/"));
+        let stats = space.add_chrome(&a).map(|_| space.stats().unwrap()).unwrap();
+        let aside = |sp: &Space| -> Vec<PathBuf> {
+            fs::read_dir(&sp.root).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().ends_with("-todelete")).collect()
+        };
+        let again = space.reindex_with(false, |_| {}).unwrap();
+        assert_eq!((again.moments, again.items, again.sources), (stats.moments, stats.items, stats.sources));
+        let kept = aside(&space);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].join("index.sqlite").is_file(), "the old cache is kept whole");
+        space.reindex_with(true, |_| {}).unwrap();
+        assert_eq!(aside(&space), kept, "the cache set aside this time is deleted after success; earlier ones stay");
+        assert!(space.index_path().is_file());
+    }
+
+    #[test]
     fn older_chrome_imports_are_compressed_in_place_and_keep_decoded_json_that_differs() {
         let dir = crate::testdir::tempdir().unwrap();
         let space = Space::create(&dir.path().join("sp"), None).unwrap();
@@ -6494,7 +6554,7 @@ pub fn serve(space_root: &std::path::Path, opts: &ServeOptions) -> Result<()> {
     std::thread::spawn(move || {
         if why.is_some() {
             let r = Space::open(&root).and_then(|s| {
-                s.reindex_with(|p| {
+                s.reindex_with(false, |p| {
                     eprintln!("ownurls: {}", p.line());
                     *REBUILD.lock().unwrap() = Some(p.line());
                 })
