@@ -3413,7 +3413,10 @@ impl Space {
     pub fn connect(&self) -> Result<Connection> {
         fs::create_dir_all(self.cache_dir())?;
         let c = Connection::open(self.index_path())?;
-        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        // The index is about 1 GB, often on a spinning disk: SQLite's default 2 MB page cache made
+        // nearly every lookup a seek. 256 MB of cache plus memory-mapped reads keep the hot pages
+        // (unique indexes for dedup, mirrors) in memory.
+        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-262144; PRAGMA mmap_size=1073741824; PRAGMA temp_store=MEMORY;")?;
         c.execute_batch(SCHEMA)?;
         Ok(c)
     }
@@ -3618,6 +3621,9 @@ impl Space {
 
     fn rebuild_index(&self, progress: &mut impl FnMut(&Progress)) -> Result<Stats> {
         let mut c = self.connect()?;
+        // A rebuild writes a brand-new index; if it is interrupted, it is simply rebuilt again. So
+        // no fsync while building (measured on a spinning disk: commits and checkpoints dominated).
+        c.execute_batch("PRAGMA synchronous=OFF;")?;
         let sources = self.source_dirs();
         let sizes: Vec<u64> = sources.iter().map(|(_, d)| dir_bytes(d).max(1)).collect();
         // The url summary at the end costs about as much as an average source.
@@ -4173,6 +4179,26 @@ pub fn profile_extras(pdir: &Path) -> Vec<Extra> {
     out
 }
 
+/// Section timer for diagnosing slow indexing: prints with OWNURLS_PROFILE=1, silent otherwise.
+struct Lap {
+    t: std::time::Instant,
+    label: String,
+    on: bool,
+}
+
+impl Lap {
+    fn new(label: String) -> Self {
+        Lap { t: std::time::Instant::now(), label, on: std::env::var_os("OWNURLS_PROFILE").is_some() }
+    }
+
+    fn mark(&mut self, what: &str) {
+        if self.on {
+            eprintln!("ownurls:     {} {what}: {:.2}s", self.label, self.t.elapsed().as_secs_f64());
+        }
+        self.t = std::time::Instant::now();
+    }
+}
+
 fn index_chrome(c: &mut Connection, id: &str, snap: &Path) -> Result<Value> {
     let tx = c.transaction()?;
     let (mut moments, mut navs, mut other) = (0, 0, 0);
@@ -4181,7 +4207,9 @@ fn index_chrome(c: &mut Connection, id: &str, snap: &Path) -> Result<Value> {
         let pdir = pdir.path();
         let profile_dir = pdir.file_name().unwrap().to_string_lossy().into_owned();
         let pname = read_json(&pdir.join("profile.json")).and_then(|p| p["name"].as_str().map(str::to_string)).unwrap_or(profile_dir.clone());
+        let mut lap = Lap::new(format!("{id} {profile_dir}"));
         let chains = HistoryChains::load(&pdir);
+        lap.mark("history chains");
         // Session files -> moments (+ navigation items with their own timestamps).
         let mut files: Vec<PathBuf> = fs::read_dir(pdir.join("sessions")).into_iter().flatten().flatten().map(|e| e.path()).collect();
         files.sort();
@@ -4206,6 +4234,7 @@ fn index_chrome(c: &mut Connection, id: &str, snap: &Path) -> Result<Value> {
                 moments += 1;
             }
         }
+        lap.mark("sessions");
         // Every History visit, kept across imports (Chrome deletes visits older than 90 days).
         {
             let devices: HashMap<String, String> = sync_devices(&pdir, None).into_iter().map(|d| (d.tag, d.name)).collect();
@@ -4268,6 +4297,7 @@ fn index_chrome(c: &mut Connection, id: &str, snap: &Path) -> Result<Value> {
                 jv.execute(params![profile_dir, cid, vid, times.get(&vid), s(&r, "normalized_url"), s(&r, "url_for_display"), r["engagement_score"].as_f64()])?;
             }
         }
+        lap.mark("visits + journeys");
         // Other devices synced to this profile -> one moment per device state.
         for d in sync_devices(&pdir, chains.as_ref()) {
             let title = format!("{pname} · {}: {} windows, {} tabs", d.name, d.windows.len(), d.windows.iter().map(|w| w.tabs.len()).sum::<usize>());
@@ -4276,6 +4306,7 @@ fn index_chrome(c: &mut Connection, id: &str, snap: &Path) -> Result<Value> {
                 moments += 1;
             }
         }
+        lap.mark("synced devices");
         // Recently closed.
         for f in fs::read_dir(pdir.join("recently_closed")).into_iter().flatten().flatten() {
             let Some(rc) = read_json(&f.path()) else { continue };
@@ -4295,6 +4326,7 @@ fn index_chrome(c: &mut Connection, id: &str, snap: &Path) -> Result<Value> {
                 }
             }
         }
+        lap.mark("recently closed");
         // Saved / closed tab groups.
         if let Some(sg) = read_json(&pdir.join("saved_tab_groups.json")) {
             for g in sg["groups"].as_array().into_iter().flatten() {
@@ -4305,22 +4337,26 @@ fn index_chrome(c: &mut Connection, id: &str, snap: &Path) -> Result<Value> {
                 }
             }
         }
+        lap.mark("saved groups");
         for b in read_jsonl(&pdir.join("bookmarks_flat.jsonl")) {
             let path: Vec<&str> = b["path"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             let ctx = format!("{pname} · bookmarks {}", path.join(" / "));
             insert_item(&tx, id, "chrome", ItemRow { kind: "bookmark", url: s(&b, "url"), title: s(&b, "name"), time: b["date_added"].as_str(), context: &ctx, moment: None, data: None })?;
             other += 1;
         }
+        lap.mark("bookmarks");
         for e in profile_extras(&pdir) {
             let ctx = format!("{pname} · {}", e.context);
             insert_item(&tx, id, "chrome", ItemRow { kind: e.kind, url: &e.url, title: &e.title, time: e.time.as_deref(), context: &ctx, moment: None, data: None })?;
             other += 1;
         }
+        lap.mark("extras");
         for h in read_jsonl(&pdir.join("history_urls.jsonl")) {
             let ctx = format!("{pname} · history · {} visits", h["visit_count"]);
             insert_item(&tx, id, "chrome", ItemRow { kind: "history", url: s(&h, "url"), title: s(&h, "title"), time: h["last_visit_time_iso"].as_str(), context: &ctx, moment: None, data: None })?;
             other += 1;
         }
+        lap.mark("history urls");
     }
     let stats = json!({"new_moments": moments, "navigations": navs, "other_items": other, "visits_new": visits_new, "visits_already_held": visits_held});
     tx.execute(

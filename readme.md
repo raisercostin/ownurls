@@ -53,7 +53,9 @@ explicit path (`serve --space`, `import --space`, `import-session-buddy`, `space
 opens the browser on the running one instead of failing.
 
 On Windows, `serve` shows a tray icon (a green target) with a "running" balloon: double-click opens
-the UI, right-click shows Open, the space and Quit (`--no-tray` turns it off). Started by
+the UI, right-click shows Open, what it is doing (for example the index rebuild with the time left),
+the space, the full version and Quit (`--no-tray` turns it off). `space reindex` shows the icon too
+while it runs. Started by
 double-click, it releases its console window, so only the tray remains; errors then appear in a
 message box.
 
@@ -67,7 +69,10 @@ message box.
 When `cache/` is missing, or the index doesn't hold exactly the sources in `data/`, ownurls rebuilds
 it from `data/` by itself. Commands rebuild first; `serve` listens at once, logs each source with the
 time so far and an estimate of the time left, shows that progress at the URL (the API answers 503),
-and logs "index ready" (plus a tray balloon) when the data is there. About 8 minutes for 43 sources.
+and logs "index ready" (plus a tray balloon) when the data is there. About 2 minutes for 43 sources
+on a spinning disk. The log has one line per source (time, size, new moments and items) and the
+tray tooltip shows the step and the time left; `OWNURLS_PROFILE=1` also times each part of a Chrome
+import.
 
 A rebuild never deletes the old cache first: it renames `cache/` to `cache-<time>-todelete` next to
 it and logs that name. Delete it once you're happy with the new index; it is derived data.
