@@ -81,6 +81,21 @@ it and logs that name. Delete it once you're happy with the new index; it is der
 `data/` only grows: imports add new folders, and only `space gc` rewrites files (hard links,
 compression). Copy it at any time except while gc runs. The server and imports can keep running.
 
+**`ownurls space backup`** does it with rsync and remembers the destination and the time of the
+last successful backup in the user config (`%APPDATA%/ownurls/config.json`), never in the repo.
+`serve` logs the backup age, the tray menu shows it, and after 7 days (or with no backup yet) a
+balloon reminds you once per start.
+
+```bash
+ownurls space backup --to <user>@<host>:<backup-dir>/ --rsh "ssh -p <port> -o BatchMode=yes"   --rsync-path /opt/bin/rsync          # first time (Synology: rsync is /opt/bin/rsync); remembered
+ownurls space backup                   # every later time: the default space, same destination
+ownurls space backup --dry-run         # what would be copied
+ownurls space backup --mirror          # make the backup identical: lists what it would delete first,
+ownurls space backup --mirror --yes    #   then deletes with --yes; refuses an incomplete data/
+```
+
+On Windows it runs the MSYS2 rsync (with its own ssh, never Windows OpenSSH). By hand:
+
 ```bash
 # to another machine over ssh (on Windows: an MSYS2 rsync with an MSYS2 ssh, never Windows OpenSSH)
 rsync --itemize-changes --recursive --links --times --no-perms --modify-window=1 --partial \

@@ -96,7 +96,10 @@ enum Command {
         space: PathBuf,
         files: Vec<PathBuf>,
     },
-    /// Manage a space.
+    /// Manage a space: create, stats, backup, reindex, gc, verify, extract (`space --help`).
+    ///
+    /// A space is a folder: data/ holds every source byte for byte (back it up), cache/ the
+    /// derived index (rebuilt by reindex).
     Space {
         #[command(subcommand)]
         action: SpaceCommand,
@@ -151,6 +154,31 @@ enum SpaceCommand {
     },
     /// Check whether original Session Buddy files are fully held by the space (safe to delete).
     Verify { dir: PathBuf, files: Vec<PathBuf> },
+    /// Copy data/ with rsync to a backup (remembered in the user config, never in the repo).
+    /// Without --mirror nothing is deleted on the backup side.
+    Backup {
+        /// The space (default: OWNURLS_SPACE, the current directory if it is a space, or the last used).
+        dir: Option<PathBuf>,
+        /// Destination: user@host:dir or a folder; data/ goes into it. Remembered for next time.
+        #[arg(long)]
+        to: Option<String>,
+        /// ssh command for rsync, e.g. "ssh -p <port> -o BatchMode=yes". Remembered.
+        #[arg(long)]
+        rsh: Option<String>,
+        /// rsync on the other side, e.g. /opt/bin/rsync (Synology). Remembered.
+        #[arg(long)]
+        rsync_path: Option<String>,
+        /// Make the backup identical to data/ (rsync --delete). Lists what it would delete first and
+        /// needs --yes for that; refuses a data/ that looks incomplete.
+        #[arg(long)]
+        mirror: bool,
+        /// Confirm the deletions --mirror listed.
+        #[arg(long)]
+        yes: bool,
+        /// Show what would be copied; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Restore a Chrome import's original files (manifest.json + raw/, decompressed), byte-identical.
     Extract {
         dir: PathBuf,
@@ -200,6 +228,11 @@ fn run(cli: Cli) -> Result<()> {
                 } else {
                     print!("{}", space::gc_text(&r));
                 }
+            }
+            SpaceCommand::Backup { dir, to, rsh, rsync_path, mirror, yes, dry_run } => {
+                let space = default_space::resolve(dir.as_deref())?;
+                let o = backup::Options { to: to.clone(), rsh: rsh.clone(), rsync_path: rsync_path.clone(), mirror: *mirror, yes: *yes, dry_run: *dry_run };
+                println!("{}", backup::run(&space, &o)?);
             }
             SpaceCommand::Extract { dir, source, out } => {
                 let sp = space::Space::open(dir)?;
@@ -388,9 +421,22 @@ mod default_space {
         p.join("data").join("space.json").is_file() || p.join("space.json").is_file()
     }
 
+    /// The user config (`{}` when missing or unreadable).
+    pub fn config() -> serde_json::Value {
+        config_file().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| serde_json::json!({}))
+    }
+
+    /// Change the user config and write it back (best effort, like `remember`).
+    pub fn update_config(change: impl FnOnce(&mut serde_json::Value)) {
+        let Some(file) = config_file() else { return };
+        let mut v = config();
+        change(&mut v);
+        let _ = file.parent().map(std::fs::create_dir_all);
+        let _ = serde_json::to_vec_pretty(&v).map(|b| std::fs::write(&file, b));
+    }
+
     pub fn remembered() -> Option<PathBuf> {
-        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(config_file()?).ok()?).ok()?;
-        v["space"].as_str().map(PathBuf::from)
+        config()["space"].as_str().map(PathBuf::from)
     }
 
     pub fn resolve(explicit: Option<&Path>) -> Result<PathBuf> {
@@ -416,15 +462,236 @@ mod default_space {
 
     /// Best effort: the config only saves typing, so a failure to write it is not an error.
     pub fn remember(space: &Path) {
-        let (Some(file), Ok(abs)) = (config_file(), std::path::absolute(space)) else { return };
-        let mut v: serde_json::Value = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| serde_json::json!({}));
+        let Ok(abs) = std::path::absolute(space) else { return };
         let abs = abs.to_string_lossy().replace('\\', "/");
-        if v["space"].as_str() == Some(abs.as_str()) {
+        if config()["space"].as_str() == Some(abs.as_str()) {
             return;
         }
-        v["space"] = abs.into();
-        let _ = file.parent().map(std::fs::create_dir_all);
-        let _ = serde_json::to_vec_pretty(&v).map(|b| std::fs::write(&file, b));
+        update_config(|v| v["space"] = abs.into());
+    }
+}
+
+/// `space backup`: copy a space's data/ with rsync to a destination remembered in the user config
+/// (never in the repo), and remember when the last backup succeeded (serve reminds after 7 days).
+pub mod backup {
+    use anyhow::{bail, Context, Result};
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// Days after which serve reminds about a backup.
+    pub const REMIND_AFTER_DAYS: i64 = 7;
+
+    #[derive(Debug, Clone, Default)]
+    pub struct Target {
+        /// rsync destination: `user@host:dir` or a local folder; data/ goes into it.
+        pub to: String,
+        /// ssh command for rsync (RSYNC_RSH), e.g. `ssh -p <port> -o BatchMode=yes`.
+        pub rsh: Option<String>,
+        /// rsync on the other side, e.g. /opt/bin/rsync on Synology.
+        pub rsync_path: Option<String>,
+        pub last_ok: Option<String>,
+    }
+
+    fn key(space: &Path) -> String {
+        std::path::absolute(space).unwrap_or(space.to_path_buf()).to_string_lossy().replace('\\', "/")
+    }
+
+    /// The remembered target of a space.
+    pub fn target(space: &Path) -> Option<Target> {
+        let v = crate::default_space::config();
+        let b = &v["backups"][key(space)];
+        let s = |k: &str| b[k].as_str().filter(|x| !x.is_empty()).map(str::to_string);
+        Some(Target { to: s("to")?, rsh: s("rsh"), rsync_path: s("rsync_path"), last_ok: s("last_ok") })
+    }
+
+    fn save(space: &Path, t: &Target) {
+        crate::default_space::update_config(|v| {
+            if !v["backups"].is_object() {
+                v["backups"] = json!({});
+            }
+            v["backups"][key(space)] = json!({"to": t.to, "rsh": t.rsh, "rsync_path": t.rsync_path, "last_ok": t.last_ok});
+        });
+    }
+
+    /// "3 days ago (to host:dir)" / None when never backed up; plus whether to remind.
+    pub fn age(space: &Path) -> (String, bool) {
+        let Some(t) = target(space) else { return ("no backup yet: run `ownurls space backup --to <dest>`".into(), true) };
+        let Some(last) = t.last_ok.as_deref().and_then(|l| chrono::DateTime::parse_from_rfc3339(l).ok()) else {
+            return (format!("no successful backup yet to {}", t.to), true);
+        };
+        let days = (chrono::Utc::now() - last.with_timezone(&chrono::Utc)).num_days();
+        let when = match days {
+            0 => "today".to_string(),
+            1 => "yesterday".to_string(),
+            d => format!("{d} days ago"),
+        };
+        (format!("last backup {when} to {}", t.to), days >= REMIND_AFTER_DAYS)
+    }
+
+    /// `E:/x` or `E:\x` -> `/e/x` for the MSYS rsync on Windows; other paths unchanged.
+    pub fn msys(p: &str) -> String {
+        let b = p.as_bytes();
+        if cfg!(windows) && b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\') {
+            format!("/{}/{}", (b[0] as char).to_ascii_lowercase(), p[3..].replace('\\', "/"))
+        } else {
+            p.to_string()
+        }
+    }
+
+    /// The rsync to run: on Windows the MSYS2 one (scoopix's rsync.cmd sets up its own ssh), never a
+    /// Windows OpenSSH pairing.
+    fn rsync_program() -> PathBuf {
+        if cfg!(windows) {
+            for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+                for name in ["rsync.cmd", "rsync.exe"] {
+                    if dir.join(name).is_file() {
+                        return dir.join(name);
+                    }
+                }
+            }
+        }
+        PathBuf::from("rsync")
+    }
+
+    /// data/ is complete enough to be the master of a mirror: space.json, and every Chrome import
+    /// has its manifest and raw/. A mirror deletes on the backup side, so refuse a damaged source.
+    fn check_mirror_source(data: &Path) -> Result<()> {
+        if !data.join("space.json").is_file() {
+            bail!("{} has no space.json; refusing to mirror it", data.display());
+        }
+        let mut imports = 0;
+        for e in std::fs::read_dir(data.join("sources/chrome")).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() && !e.file_name().to_string_lossy().starts_with('.') {
+                if !p.join("manifest.json").is_file() || !p.join("raw").is_dir() {
+                    bail!("{} has no manifest.json or raw/; refusing to mirror (it would delete the good copy on the backup side)", p.display());
+                }
+                imports += 1;
+            }
+        }
+        let sb = std::fs::read_dir(data.join("sources/session-buddy")).into_iter().flatten().count();
+        if imports + sb == 0 {
+            bail!("{} holds no sources; refusing to mirror it", data.display());
+        }
+        Ok(())
+    }
+
+    fn rsync(t: &Target, data: &Path, mirror: bool, dry_run: bool) -> Result<(bool, Vec<String>)> {
+        let mut cmd = Command::new(rsync_program());
+        cmd.args(["--itemize-changes", "--recursive", "--links", "--times", "--no-perms", "--modify-window=1", "--partial", "--stats"]);
+        if mirror {
+            cmd.arg("--delete");
+        }
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        if let Some(p) = &t.rsync_path {
+            cmd.arg(format!("--rsync-path={p}"));
+        }
+        if let Some(r) = &t.rsh {
+            cmd.env("RSYNC_RSH", r);
+        }
+        cmd.arg(msys(&data.to_string_lossy().replace('\\', "/"))).arg(msys(&t.to));
+        let out = cmd.output().with_context(|| format!("run {} (install rsync, e.g. `scoopix install main/rsync`)", rsync_program().display()))?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !dry_run {
+            print!("{text}");
+        }
+        eprint!("{}", err.lines().filter(|l| !l.starts_with("** ")).map(|l| format!("{l}\n")).collect::<String>());
+        Ok((out.status.success(), text.lines().map(str::to_string).collect()))
+    }
+
+    pub struct Options {
+        pub to: Option<String>,
+        pub rsh: Option<String>,
+        pub rsync_path: Option<String>,
+        pub mirror: bool,
+        pub yes: bool,
+        pub dry_run: bool,
+    }
+
+    /// Back up `<space>/data` into the target (data/ lands in it). Returns a one-line summary.
+    pub fn run(space: &Path, o: &Options) -> Result<String> {
+        let data = space.join("data");
+        if !data.join("space.json").is_file() {
+            bail!("{} is not a space (no data/space.json)", space.display());
+        }
+        let mut t = target(space).unwrap_or_default();
+        if let Some(to) = &o.to {
+            t.to = to.clone();
+        }
+        if o.rsh.is_some() {
+            t.rsh = o.rsh.clone();
+        }
+        if o.rsync_path.is_some() {
+            t.rsync_path = o.rsync_path.clone();
+        }
+        if t.to.is_empty() {
+            bail!("no backup destination for {}: pass --to <user@host:dir | dir> once (remembered in the user config)", space.display());
+        }
+        // Remembered at once (last_ok unchanged), so a run stopped by --mirror's list keeps it.
+        save(space, &t);
+        if o.mirror {
+            check_mirror_source(&data)?;
+            let (ok, lines) = rsync(&t, &data, true, true)?;
+            if !ok {
+                bail!("rsync dry run failed; nothing changed");
+            }
+            let deleting: Vec<&String> = lines.iter().filter(|l| l.starts_with("*deleting")).collect();
+            if !deleting.is_empty() && !o.yes {
+                for l in deleting.iter().take(30) {
+                    println!("{l}");
+                }
+                if deleting.len() > 30 {
+                    println!("... {} deletions in all", deleting.len());
+                }
+                bail!("--mirror would delete {} paths on {} that are not in {} (listed above); run again with --yes to do it", deleting.len(), t.to, data.display());
+            }
+        }
+        let (ok, lines) = rsync(&t, &data, o.mirror, o.dry_run)?;
+        if !ok {
+            bail!("rsync failed; the last successful backup is still {}", t.last_ok.as_deref().unwrap_or("none"));
+        }
+        let changed = lines.iter().filter(|l| l.starts_with('<') || l.starts_with('>') || l.starts_with("cd") || l.starts_with("*deleting")).count();
+        if o.dry_run {
+            for l in &lines {
+                println!("{l}");
+            }
+            save(space, &Target { last_ok: t.last_ok.clone(), ..t.clone() });
+            return Ok(format!("dry run: {changed} changes would go to {} (nothing copied)", t.to));
+        }
+        t.last_ok = Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        save(space, &t);
+        Ok(format!("backed up {} to {}: {changed} changes{}", data.display(), t.to, if o.mirror { " (mirror)" } else { "" }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn windows_paths_become_msys_paths_for_rsync() {
+            if cfg!(windows) {
+                assert_eq!(msys("E:/home/x/data"), "/e/home/x/data");
+                assert_eq!(msys(r"E:\home\x"), "/e/home/x");
+            }
+            assert_eq!(msys("user@host:/volume1/x"), "user@host:/volume1/x");
+            assert_eq!(msys("/e/already"), "/e/already");
+        }
+
+        #[test]
+        fn a_mirror_needs_a_complete_source() {
+            let dir = crate::testdir::tempdir().unwrap();
+            let data = dir.path().join("data");
+            assert!(check_mirror_source(&data).is_err());
+            std::fs::create_dir_all(data.join("sources/chrome/2026-11-30T10-00-00/raw")).unwrap();
+            std::fs::write(data.join("space.json"), "{}").unwrap();
+            assert!(check_mirror_source(&data).is_err(), "an import without manifest.json");
+            std::fs::write(data.join("sources/chrome/2026-11-30T10-00-00/manifest.json"), "{}").unwrap();
+            assert!(check_mirror_source(&data).is_ok());
+        }
     }
 }
 
@@ -6711,6 +6978,10 @@ pub fn serve(space_root: &std::path::Path, opts: &ServeOptions) -> Result<()> {
     };
     println!("ownurls: serving {} at {url}", space_root.display());
     eprintln!("ownurls {}", crate::full_version());
+    let (backup_age, remind) = crate::backup::age(space_root);
+    eprintln!("ownurls: {backup_age}");
+    #[cfg(windows)]
+    crate::tray::set_backup(&backup_age);
     if opts.tray {
         crate::activity::start(Some(url.clone()), space_root.display().to_string().replace('\\', "/"));
     }
@@ -6752,7 +7023,11 @@ pub fn serve(space_root: &std::path::Path, opts: &ServeOptions) -> Result<()> {
                 }
             }
         }
-        let _ = tray_on;
+        #[cfg(windows)]
+        if tray_on && remind {
+            crate::tray::balloon("ownurls: back up your space", &format!("{backup_age}. Run: ownurls space backup"));
+        }
+        let _ = (tray_on, remind);
         let t = std::time::Instant::now();
         let r = Space::open(&root).and_then(|s| {
             let c = s.connect()?;
@@ -7076,6 +7351,15 @@ mod tray {
     }
     static STATE: OnceLock<State> = OnceLock::new();
     static HWND: AtomicUsize = AtomicUsize::new(0);
+    /// "last backup 3 days ago to ...": a menu line.
+    static BACKUP: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+    pub fn set_backup(s: &str) {
+        if let Ok(mut g) = BACKUP.lock() {
+            *g = s.to_string();
+        }
+    }
+
     /// What ownurls is doing now (index progress, ready, failed): tooltip and menu.
     static STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
@@ -7217,6 +7501,10 @@ mod tray {
                 AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&s).as_ptr());
             }
             AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&format!("Space: {}", st.space)).as_ptr());
+            let b = BACKUP.lock().map(|b| b.clone()).unwrap_or_default();
+            if !b.is_empty() {
+                AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&format!("Backup: {b}")).as_ptr());
+            }
             AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&format!("Version: {}", crate::full_version())).as_ptr());
             AppendMenuW(m, MF_SEPARATOR, 0, null());
             AppendMenuW(m, MF_STRING, ID_QUIT, wide("Quit ownurls").as_ptr());
