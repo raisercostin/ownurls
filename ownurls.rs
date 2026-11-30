@@ -96,7 +96,7 @@ enum SpaceCommand {
     },
     /// Check whether original Session Buddy files are fully held by the space (safe to delete).
     Verify { dir: PathBuf, files: Vec<PathBuf> },
-    /// Restore a Chrome import's original files (manifest.json + raw/) from the blob store, byte-identical.
+    /// Restore a Chrome import's original files (manifest.json + raw/, decompressed), byte-identical.
     Extract {
         dir: PathBuf,
         /// The import, e.g. 2026-11-30T12-24-45 or chrome/2026-11-30T12-24-45.
@@ -2752,7 +2752,7 @@ pub struct Decoded {
 
 /// Decode one profile's archived raw files into `<decoded>/profiles/<dir>/`. Reads only `raw` (a
 /// directory laid out like the Chrome user-data dir) and the list of files that were copied, so it
-/// runs the same at import time and later from the blob store (the decoded JSON is derived).
+/// runs the same at import time and later from the stored raw files (the decoded JSON is derived).
 pub fn decode_profile(raw: &Path, decoded: &Path, dir: &str, profile: &Value, copied_files: &[String], keep_page_state: bool) -> Decoded {
     let mut summary = serde_json::Map::new();
     let mut errors: Vec<String> = Vec::new();
@@ -2937,8 +2937,8 @@ pub mod space {
 //!
 //! ```text
 //! <space>/data/space.json                                (XDG "data": back this up)
-//! <space>/data/blobs/<ab>/<sha256>.zst                   every distinct raw Chrome file once (zstd)
-//! <space>/data/sources/chrome/<stamp>/                   one Chrome import: manifest.json + files.json
+//! <space>/data/sources/chrome/<stamp>/manifest.json     one Chrome import: every file with size + sha256
+//! <space>/data/sources/chrome/<stamp>/raw/**.zst         its raw files, Chrome's layout, each zstd-compressed
 //! <space>/cache/decoded/chrome/<stamp>/                  decoded JSON (newest import; regenerated)
 //! <space>/data/sources/session-buddy/<sha12>-<name>/     one Session Buddy backup (verbatim, .zst)
 //! <space>/cache/index.sqlite                             (XDG "cache") derived; `space reindex` rebuilds it
@@ -3413,7 +3413,7 @@ impl Space {
         let mut c = self.connect()?;
         let mut stats = index_chrome(&mut c, &id, &self.decoded(snapshot)?)?;
         rebuild_seen(&mut c)?;
-        // Raw files into the blob store: only content not stored by an earlier import adds bytes.
+        // Raw files compressed in place (raw/X -> raw/X.zst), each verified against the manifest.
         stats["packed"] = self.pack_chrome(snapshot)?;
         self.prune_decoded();
         Ok(stats)
@@ -4337,129 +4337,186 @@ impl Space {
         self.latest_chrome().map(|s| self.decoded(&s)).transpose()
     }
 
-    // ---- content-addressed store: every distinct raw Chrome file once, as data/blobs/<sha>.zst ----
-
-    pub fn blobs_dir(&self) -> PathBuf {
-        self.data_dir().join("blobs")
-    }
+    // ---- raw files of a Chrome import: raw/<Chrome path>.zst, readable with plain zstd ----
 
     /// Decoded JSON of Chrome imports: derived from raw files, so it lives in cache/.
     pub fn decoded_root(&self) -> PathBuf {
         self.cache_dir().join("decoded").join("chrome")
     }
 
+    /// Where an earlier ownurls version kept raw files once for all imports (only read to migrate).
+    fn blobs_dir(&self) -> PathBuf {
+        self.data_dir().join("blobs")
+    }
+
     fn blob_path(&self, sha: &str) -> PathBuf {
         self.blobs_dir().join(&sha[..2]).join(format!("{sha}.zst"))
     }
 
-    /// Store a file's bytes once. A new blob is kept only after it decompresses to the same sha256.
-    /// Returns (size, sha256, compressed bytes added: 0 when the content was already stored).
-    fn put_blob(&self, file: &Path) -> Result<(u64, String, u64)> {
-        let (size, sha) = hash_file(file)?;
-        let dst = self.blob_path(&sha);
-        if dst.is_file() {
-            return Ok((size, sha, 0));
-        }
-        fs::create_dir_all(dst.parent().unwrap())?;
-        let tmp = unique_tmp(&dst);
-        zstd_compress(file, &tmp)?;
-        let (s2, sha2) = hash_reader(zstd_reader(&tmp)?)?;
-        if (s2, &sha2) != (size, &sha) {
-            let _ = fs::remove_file(&tmp);
-            bail!("{}: compressed blob does not round-trip (sha256 {sha2} != {sha}); nothing changed", file.display());
-        }
-        if let Err(e) = fs::rename(&tmp, &dst) {
-            let _ = fs::remove_file(&tmp);
-            if !dst.is_file() {
-                return Err(e.into());
+    /// Every raw file of a Chrome import, wherever it is stored: plain or `.zst` under raw/, or (from an
+    /// earlier version) in data/blobs listed by files.json. Sorted by path.
+    fn raw_entries(&self, src: &Path) -> Result<Vec<RawEntry>> {
+        let mut out = Vec::new();
+        let raw = src.join("raw");
+        let mut stack = vec![raw.clone()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let rel = p.strip_prefix(&raw).unwrap().to_string_lossy().replace('\\', "/");
+                if rel.contains(".tmp-") {
+                    continue;
+                }
+                match rel.strip_suffix(".zst") {
+                    Some(r) => out.push(RawEntry { rel: r.to_string(), at: RawAt::Zst(p) }),
+                    None => out.push(RawEntry { rel, at: RawAt::Plain(p) }),
+                }
             }
         }
-        Ok((size, sha, fs::metadata(&dst)?.len()))
+        if src.join("files.json").is_file() {
+            for f in stored_files(src)? {
+                if !out.iter().any(|e| e.rel == f.path) {
+                    out.push(RawEntry { rel: f.path.clone(), at: RawAt::Blob(f) });
+                }
+            }
+        }
+        // A plain file next to its own .zst (pack interrupted): the plain one is the original.
+        out.sort_by(|a, b| a.rel.cmp(&b.rel).then(matches!(a.at, RawAt::Plain(_)).cmp(&matches!(b.at, RawAt::Plain(_))).reverse()));
+        out.dedup_by(|b, a| a.rel == b.rel);
+        Ok(out)
     }
 
-    /// Write a blob's original bytes to `dst`, checking size and sha256 on the way.
-    fn restore_blob(&self, f: &StoredFile, dst: &Path) -> Result<()> {
+    /// Write one raw file's original bytes to `dst`. Checked against the sha256 the manifest recorded
+    /// at import time (and the blob's own sha256); a mismatch leaves `dst` untouched.
+    fn restore_raw(&self, e: &RawEntry, expected: &HashMap<String, String>, dst: &Path) -> Result<()> {
         if let Some(p) = dst.parent() {
             fs::create_dir_all(p)?;
         }
+        let blob = match &e.at {
+            RawAt::Blob(f) => self.blob_path(&f.sha256),
+            _ => PathBuf::new(),
+        };
+        let reader: Box<dyn std::io::Read> = match &e.at {
+            RawAt::Plain(p) => Box::new(fs::File::open(p)?),
+            RawAt::Zst(p) => Box::new(zstd_reader(p)?),
+            RawAt::Blob(_) => Box::new(zstd_reader(&blob)?),
+        };
         let tmp = unique_tmp(dst);
-        let (n, sha) = {
+        let written = (|| -> Result<(u64, String)> {
             let mut w = std::io::BufWriter::new(fs::File::create(&tmp)?);
-            let r = copy_hashing(zstd_reader(&self.blob_path(&f.sha256)).with_context(|| format!("blob of {}", f.path))?, &mut w)?;
+            let r = copy_hashing(reader, &mut w)?;
             use std::io::Write;
             w.flush()?;
-            r
+            Ok(r)
+        })();
+        let (n, sha) = match written {
+            Ok(x) => x,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.context(format!("read raw/{}", e.rel)));
+            }
         };
-        if (n, sha.as_str()) != (f.size, f.sha256.as_str()) {
-            let _ = fs::remove_file(&tmp);
-            bail!("{}: blob {} restored to {n} bytes / sha256 {sha}, expected {} / {}", f.path, f.sha256, f.size, f.sha256);
+        let want = match &e.at {
+            RawAt::Blob(f) => Some(f.sha256.as_str()),
+            _ => expected.get(&e.rel).map(String::as_str),
+        };
+        if let Some(w) = want {
+            if w != sha {
+                let _ = fs::remove_file(&tmp);
+                bail!("raw/{}: restored to {n} bytes with sha256 {sha}, but {w} was recorded; refused", e.rel);
+            }
         }
-        if let Err(e) = fs::rename(&tmp, dst) {
+        if let Err(err) = fs::rename(&tmp, dst) {
             let _ = fs::remove_file(&tmp);
             if !dst.is_file() {
-                return Err(e.into());
+                return Err(err.into());
             }
         }
         Ok(())
     }
 
-    /// Move a Chrome import's raw/ into the blob store, leaving manifest.json + files.json. Every
-    /// file is cross-checked against the sha256 the manifest recorded at import time; raw/ is
-    /// removed only after files.json is written and every blob round-tripped.
+    /// Compress a Chrome import's raw files in place: raw/X -> raw/X.zst, so the folder stays readable
+    /// with plain zstd. Each file must match the sha256 the manifest recorded, and X is removed only
+    /// after X.zst decompresses to the same bytes. Blob-stored files (earlier version) are copied back
+    /// to raw/X.zst the same way. Safe to run again after an interruption.
     pub fn pack_chrome(&self, src: &Path) -> Result<Value> {
-        let raw = src.join("raw");
-        if !raw.is_dir() {
-            return Ok(json!({"source": src.file_name().map(|n| n.to_string_lossy().into_owned()), "packed": false}));
-        }
+        let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let t = std::time::Instant::now();
         let expected = manifest_shas(src);
-        let mut paths = Vec::new();
-        let mut stack = vec![raw.clone()];
-        while let Some(d) = stack.pop() {
-            for e in fs::read_dir(&d)?.flatten() {
-                let p = e.path();
-                if p.is_dir() { stack.push(p) } else { paths.push(p) }
-            }
-        }
-        paths.sort();
-        let (mut files, mut bytes, mut added) = (Vec::new(), 0u64, 0u64);
-        for p in paths {
-            let rel = p.strip_prefix(&raw).unwrap().to_string_lossy().replace('\\', "/");
-            let (size, sha, stored) = self.put_blob(&p)?;
-            if let Some(e) = expected.get(&rel) {
-                if e != &sha {
-                    bail!("{}: raw/{rel} has sha256 {sha} but the manifest recorded {e}; not packed", src.display());
+        let (mut files, mut bytes, mut packed, mut from_blobs) = (0usize, 0u64, 0u64, 0usize);
+        for e in self.raw_entries(src)? {
+            let zst = safe_join(&src.join("raw"), &format!("{}.zst", e.rel))?;
+            match &e.at {
+                RawAt::Zst(p) => {
+                    files += 1;
+                    packed += fs::metadata(p)?.len();
+                    continue;
+                }
+                RawAt::Plain(p) => {
+                    let (size, sha) = hash_file(p)?;
+                    if let Some(w) = expected.get(&e.rel) {
+                        if w != &sha {
+                            bail!("{}: raw/{} has sha256 {sha} but the manifest recorded {w}; not packed", src.display(), e.rel);
+                        }
+                    }
+                    let tmp = unique_tmp(&zst);
+                    zstd_compress(p, &tmp)?;
+                    let back = hash_reader(zstd_reader(&tmp)?)?;
+                    if back != (size, sha.clone()) {
+                        let _ = fs::remove_file(&tmp);
+                        bail!("{}: raw/{} does not round-trip through zstd; not packed", src.display(), e.rel);
+                    }
+                    fs::rename(&tmp, &zst)?;
+                    fs::remove_file(p)?;
+                    bytes += size;
+                }
+                RawAt::Blob(f) => {
+                    let blob = self.blob_path(&f.sha256);
+                    let back = hash_reader(zstd_reader(&blob)?).with_context(|| format!("blob of raw/{}", e.rel))?;
+                    if back != (f.size, f.sha256.clone()) || expected.get(&e.rel).is_some_and(|w| w != &f.sha256) {
+                        bail!("{}: the blob of raw/{} does not hold the recorded content; nothing changed", src.display(), e.rel);
+                    }
+                    if let Some(d) = zst.parent() {
+                        fs::create_dir_all(d)?;
+                    }
+                    let tmp = unique_tmp(&zst);
+                    fs::copy(&blob, &tmp)?;
+                    fs::rename(&tmp, &zst)?;
+                    bytes += f.size;
+                    from_blobs += 1;
                 }
             }
-            bytes += size;
-            added += stored;
-            files.push(StoredFile { path: rel, size, sha256: sha });
+            files += 1;
+            packed += fs::metadata(&zst)?.len();
         }
-        let doc = json!({"format": "ownurls.files.v1", "blobs": "data/blobs/<sha256[0..2]>/<sha256>.zst", "files": files});
-        let tmp = unique_tmp(&src.join("files.json"));
-        fs::write(&tmp, serde_json::to_vec_pretty(&doc)?)?;
-        fs::rename(&tmp, src.join("files.json"))?;
-        fs::remove_dir_all(&raw).with_context(|| format!("remove {} after packing (all files are in the blob store)", raw.display()))?;
-        let r = json!({"source": src.file_name().map(|n| n.to_string_lossy().into_owned()), "packed": true, "files": files.len(),
-            "bytes": bytes, "blob_bytes_added": added, "seconds": t.elapsed().as_secs_f64()});
-        eprintln!("ownurls: packed {}: {} files, {:.1} MB -> {:.1} MB new in data/blobs ({:.1}s)", r["source"].as_str().unwrap_or(""), files.len(), bytes as f64 / 1e6, added as f64 / 1e6, t.elapsed().as_secs_f64());
+        if src.join("files.json").is_file() {
+            fs::remove_file(src.join("files.json"))?;
+        }
+        let r = json!({"source": name, "files": files, "bytes_packed_now": bytes, "from_blobs": from_blobs, "zst_bytes": packed, "seconds": t.elapsed().as_secs_f64()});
+        if bytes > 0 {
+            eprintln!("ownurls: packed {name}: {files} raw files as .zst, {:.1} MB in raw/ ({:.1}s)", packed as f64 / 1e6, t.elapsed().as_secs_f64());
+        }
         Ok(r)
     }
 
-    /// Restore a Chrome import as it was stored before packing: `<dest>/manifest.json` + `<dest>/raw/`,
-    /// byte-identical (every file's size and sha256 checked). Returns the number of raw files.
+    /// Restore a Chrome import's original files: `<dest>/manifest.json` + `<dest>/raw/` laid out like
+    /// Chrome's user-data dir, byte-identical (sha256 checked). Returns the number of raw files.
     pub fn extract_chrome(&self, src: &Path, dest: &Path) -> Result<usize> {
-        let files = stored_files(src)?;
+        let entries = self.raw_entries(src)?;
+        let expected = manifest_shas(src);
         fs::create_dir_all(dest)?;
         fs::copy(src.join("manifest.json"), dest.join("manifest.json"))?;
-        for f in &files {
-            self.restore_blob(f, &safe_join(&dest.join("raw"), &f.path)?)?;
+        for e in &entries {
+            self.restore_raw(e, &expected, &safe_join(&dest.join("raw"), &e.rel)?)?;
         }
-        Ok(files.len())
+        Ok(entries.len())
     }
 
-    /// One raw file of a Chrome import as a plain file (SQLite can't read .zst): raw/ when the import
-    /// isn't packed, otherwise restored from the blob store into cache/raw/<stamp>/ once.
+    /// One raw file of a Chrome import as a plain file (SQLite can't read .zst): raw/X when plain,
+    /// otherwise decompressed into cache/raw/<stamp>/ once.
     pub fn raw_file(&self, src: &Path, rel: &str) -> Result<Option<PathBuf>> {
         let plain = safe_join(&src.join("raw"), rel)?;
         if plain.is_file() {
@@ -4469,16 +4526,13 @@ impl Space {
         if cached.is_file() {
             return Ok(Some(cached));
         }
-        if !src.join("files.json").is_file() {
-            return Ok(None);
-        }
-        let Some(f) = stored_files(src)?.into_iter().find(|f| f.path == rel) else { return Ok(None) };
-        self.restore_blob(&f, &cached)?;
+        let Some(e) = self.raw_entries(src)?.into_iter().find(|e| e.rel == rel) else { return Ok(None) };
+        self.restore_raw(&e, &manifest_shas(src), &cached)?;
         Ok(Some(cached))
     }
 
-    /// The decoded JSON of a Chrome import (a folder with manifest.json + profiles/). Imports from
-    /// before the blob store keep it in data/; otherwise cache/decoded/, regenerated when missing.
+    /// The decoded JSON of a Chrome import (a folder with manifest.json + profiles/). Imports decoded
+    /// by an older version keep theirs in data/; otherwise cache/decoded/, regenerated when missing.
     pub fn decoded(&self, src: &Path) -> Result<PathBuf> {
         if src.join("profiles").is_dir() {
             return Ok(src.to_path_buf());
@@ -4490,12 +4544,13 @@ impl Space {
         Ok(out)
     }
 
-    /// Decode a Chrome import again from its raw files (raw/ or the blob store) into `out`.
+    /// Decode a Chrome import again from its raw files into `out`.
     fn redecode(&self, src: &Path, out: &Path) -> Result<()> {
         let _ = fs::remove_dir_all(out);
         let manifest = read_json(&src.join("manifest.json")).with_context(|| format!("read {}/manifest.json", src.display()))?;
         let tmp = self.cache_dir().join("tmp").join(format!("raw-{}-{}", src.file_name().unwrap().to_string_lossy(), std::process::id()));
-        let raw = if src.join("raw").is_dir() {
+        let all_plain = self.raw_entries(src)?.iter().all(|e| matches!(e.at, RawAt::Plain(_)));
+        let raw = if all_plain {
             src.join("raw")
         } else {
             let _ = fs::remove_dir_all(&tmp);
@@ -4530,37 +4585,41 @@ impl Space {
         let _ = fs::remove_dir_all(self.cache_dir().join("tmp"));
     }
 
-    /// Bring Chrome imports from before the blob store to it: decode again from raw/ and compare with
-    /// the stored decoded JSON, pack raw/ into blobs, and drop the stored decoded JSON only when the
-    /// new decode is identical (otherwise it stays in data/ and the differences are reported).
-    /// With `mark`, only reports what would happen.
+    /// Bring Chrome imports stored by earlier versions to raw/<path>.zst: plain raw files are
+    /// compressed in place, blob-stored ones (data/blobs + files.json) are copied back into raw/.
+    /// Decoded JSON stored in data/ is decoded again and compared; it is dropped only when identical
+    /// (otherwise it stays and the differences are reported). data/blobs is removed only for blobs
+    /// that are now held, verified, in an import's raw/. With `mark`, only reports what would happen.
     pub fn migrate_chrome(&self, mark: bool) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         let mut srcs: Vec<PathBuf> = fs::read_dir(self.chrome_root()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("manifest.json").is_file()).collect();
         srcs.sort();
-        for src in srcs {
-            let (has_raw, has_decoded) = (src.join("raw").is_dir(), src.join("profiles").is_dir());
-            if !has_raw && !has_decoded {
+        for src in &srcs {
+            let entries = self.raw_entries(src)?;
+            let to_pack = entries.iter().filter(|e| !matches!(e.at, RawAt::Zst(_))).count();
+            let has_decoded = src.join("profiles").is_dir();
+            if to_pack == 0 && !has_decoded {
                 continue;
             }
             let name = src.file_name().unwrap().to_string_lossy().into_owned();
             if mark {
-                out.push(json!({"source": name, "raw_bytes": dir_bytes(&src.join("raw")), "decoded_bytes": dir_bytes(&src.join("profiles")), "done": false}));
+                let from_blobs = entries.iter().filter(|e| matches!(e.at, RawAt::Blob(_))).count();
+                out.push(json!({"source": name, "to_pack": to_pack, "from_blobs": from_blobs, "decoded_bytes": dir_bytes(&src.join("profiles")), "done": false}));
                 continue;
             }
             let mut r = json!({"source": name, "decoded_bytes": dir_bytes(&src.join("profiles"))});
             let differences = if has_decoded {
-                eprintln!("ownurls: {name}: decoding again from raw/ to compare with the stored decoded JSON");
+                eprintln!("ownurls: {name}: decoding again from the raw files to compare with the stored decoded JSON");
                 let fresh = self.cache_dir().join("tmp").join(format!("redecode-{name}"));
-                self.redecode(&src, &fresh)?;
+                self.redecode(src, &fresh)?;
                 let d = compare_decoded(&src.join("profiles"), &fresh.join("profiles"))?;
                 let _ = fs::remove_dir_all(&fresh);
                 d
             } else {
                 Vec::new()
             };
-            if has_raw {
-                r["pack"] = self.pack_chrome(&src)?;
+            if to_pack > 0 {
+                r["pack"] = self.pack_chrome(src)?;
             }
             if has_decoded && differences.is_empty() {
                 fs::remove_dir_all(src.join("profiles"))?;
@@ -4572,12 +4631,52 @@ impl Space {
             }
             out.push(r);
         }
+        if !mark && self.blobs_dir().is_dir() {
+            // A blob may go only when its content now sits in some import's raw/ as .zst.
+            let mut held = std::collections::HashSet::new();
+            for src in &srcs {
+                for (rel, sha) in manifest_shas(src) {
+                    if safe_join(&src.join("raw"), &format!("{rel}.zst")).is_ok_and(|p| p.is_file()) {
+                        held.insert(sha);
+                    }
+                }
+            }
+            let (mut removed, mut kept) = (0usize, Vec::new());
+            for sub in fs::read_dir(self.blobs_dir())?.flatten() {
+                for b in fs::read_dir(sub.path()).into_iter().flatten().flatten() {
+                    let n = b.file_name().to_string_lossy().into_owned();
+                    if n.strip_suffix(".zst").is_some_and(|sha| held.contains(sha)) {
+                        fs::remove_file(b.path())?;
+                        removed += 1;
+                    } else {
+                        kept.push(n);
+                    }
+                }
+                let _ = fs::remove_dir(sub.path());
+            }
+            let _ = fs::remove_dir(self.blobs_dir());
+            out.push(json!({"blobs_removed": removed, "blobs_kept": kept}));
+        }
         self.prune_decoded();
         Ok(out)
     }
 }
 
-/// One raw file of a packed Chrome import (files.json).
+/// One raw file of a Chrome import and where its bytes are.
+struct RawEntry {
+    /// Path relative to raw/, as in Chrome's user-data dir (without .zst).
+    rel: String,
+    at: RawAt,
+}
+
+enum RawAt {
+    Plain(PathBuf),
+    Zst(PathBuf),
+    /// data/blobs of an earlier version, listed in files.json.
+    Blob(StoredFile),
+}
+
+/// One raw file in files.json (earlier versions stored raw files once in data/blobs).
 #[derive(Serialize, Deserialize, Clone)]
 struct StoredFile {
     path: String,
@@ -5277,7 +5376,7 @@ pub fn gc(space: &Space, mark: bool) -> Result<Value> {
     }
     tx.commit()?;
     Ok(json!({"mode": if mark { "mark (nothing changed on disk)" } else { "link" }, "duplicate_files": rows.len(),
-        "linked_now": linked, "bytes_linked_now": bytes, "compressed": compressed, "chrome_blobs": chrome, "sources": duplicate_report(&c)?}))
+        "linked_now": linked, "bytes_linked_now": bytes, "compressed": compressed, "chrome_raw": chrome, "sources": duplicate_report(&c)?}))
 }
 
 /// Human-readable gc report: one block per source.
@@ -5299,14 +5398,21 @@ pub fn gc_text(r: &Value) -> String {
             s += &format!("compressed {} Session Buddy sources: {:.1} MB -> {:.1} MB (verified by sha256)\n", comp.len(), sum("bytes") / 1e6, sum("compressed") / 1e6);
         }
     }
-    for x in r["chrome_blobs"].as_array().into_iter().flatten() {
-        let src = x["source"].as_str().unwrap_or("");
-        if x["done"] == false {
-            s += &format!("would move chrome/{src} to data/blobs: raw {} + decoded JSON {} (decoded is regenerated in cache/)\n", mb(&x["raw_bytes"]), mb(&x["decoded_bytes"]));
+    for x in r["chrome_raw"].as_array().into_iter().flatten() {
+        if let Some(n) = x["blobs_removed"].as_u64() {
+            s += &format!("data/blobs: {n} blobs removed (each now in an import's raw/ as .zst)\n");
+            for k in x["blobs_kept"].as_array().into_iter().flatten() {
+                s += &format!("  kept {} (not held by any import's raw/)\n", k.as_str().unwrap_or(""));
+            }
             continue;
         }
-        if x["pack"]["packed"] == true {
-            s += &format!("packed chrome/{src}: {} files, {} -> {} new in data/blobs (verified by sha256)\n", x["pack"]["files"], mb(&x["pack"]["bytes"]), mb(&x["pack"]["blob_bytes_added"]));
+        let src = x["source"].as_str().unwrap_or("");
+        if x["done"] == false {
+            s += &format!("would compress chrome/{src}: {} raw files to raw/**.zst ({} from data/blobs); stored decoded JSON {}\n", x["to_pack"], x["from_blobs"], mb(&x["decoded_bytes"]));
+            continue;
+        }
+        if x["pack"].is_object() {
+            s += &format!("packed chrome/{src}: {} raw files, {} -> {} in raw/**.zst ({} from data/blobs; sha256 checked)\n", x["pack"]["files"], mb(&x["pack"]["bytes_packed_now"]), mb(&x["pack"]["zst_bytes"]), x["pack"]["from_blobs"]);
         }
         if let Some(d) = x["decoded"].as_str() {
             s += &format!("  decoded JSON ({}): {d}\n", mb(&x["decoded_bytes"]));
@@ -5503,19 +5609,24 @@ mod tests {
     }
 
     #[test]
-    fn chrome_imports_are_stored_once_in_blobs_and_decoded_into_cache() {
+    fn chrome_imports_keep_a_readable_raw_tree_of_zst_files_and_decode_into_cache() {
         let dir = crate::testdir::tempdir().unwrap();
         let space = Space::create(&dir.path().join("sp"), None).unwrap();
         let a = fake_chrome_import(&space, "2026-11-30T10-00-00", &bookmarks_with("https://a.example/"));
         let b = fake_chrome_import(&space, "2026-11-30T11-00-00", &bookmarks_with("https://b.example/"));
         let sa = space.add_chrome(&a).unwrap();
         assert_eq!(sa["packed"]["files"], 3);
-        let sb = space.add_chrome(&b).unwrap();
-        assert_eq!(count_files(&space.blobs_dir()), 4, "Local State and Preferences are stored once; only the changed Bookmarks adds a blob");
-        assert!(sb["packed"]["blob_bytes_added"].as_u64().unwrap() > 0);
-        assert!(!a.join("raw").exists() && a.join("files.json").is_file() && !a.join("profiles").exists());
+        space.add_chrome(&b).unwrap();
+        // Each import stands alone: Chrome's layout, every file a plain zstd frame, nothing else.
+        for s in [&a, &b] {
+            assert_eq!(count_files(&s.join("raw")), 3);
+            assert!(s.join("raw/Local State.zst").is_file() && !s.join("raw/Local State").exists() && !s.join("files.json").exists());
+        }
+        assert!(!space.data_dir().join("blobs").exists());
+        let plain = zstd::decode_all(fs::File::open(a.join("raw/Default/Bookmarks.zst")).unwrap()).unwrap();
+        assert_eq!(String::from_utf8(plain).unwrap(), bookmarks_with("https://a.example/"));
         // Decoded JSON is in cache/, for the newest import only.
-        assert!(!space.decoded_root().join("2026-11-30T10-00-00").exists());
+        assert!(!a.join("profiles").exists() && !space.decoded_root().join("2026-11-30T10-00-00").exists());
         let latest = space.latest_decoded().unwrap().unwrap();
         assert!(latest.starts_with(space.cache_dir()));
         assert!(fs::read_to_string(latest.join("profiles/Default/bookmarks_flat.jsonl")).unwrap().contains("https://b.example/"));
@@ -5528,7 +5639,7 @@ mod tests {
         assert_eq!(space.extract_chrome(&a, &out).unwrap(), 3);
         assert_eq!(fs::read_to_string(out.join("raw/Default/Bookmarks")).unwrap(), bookmarks_with("https://a.example/"));
         assert!(out.join("manifest.json").is_file());
-        // A reindex decodes the older import again from the blob store: same counts.
+        // A reindex decodes the older import again from its raw/: same counts.
         drop(c);
         let before = space.stats().unwrap();
         let after = space.reindex().unwrap();
@@ -5536,19 +5647,23 @@ mod tests {
         // One raw file on demand (the icons read Favicons this way).
         let p = space.raw_file(&b, "Default/Preferences").unwrap().unwrap();
         assert_eq!(fs::read_to_string(p).unwrap(), r#"{"same":1}"#);
-        // A damaged blob is refused, not restored.
-        let f = stored_files(&a).unwrap().into_iter().find(|f| f.path == "Default/Bookmarks").unwrap();
-        fs::write(space.blob_path(&f.sha256), b"garbage").unwrap();
+        // A file whose content is not what the manifest recorded is refused, not restored.
+        let other = dir.path().join("other.zst");
+        fs::write(dir.path().join("other"), bookmarks_with("https://evil.example/")).unwrap();
+        zstd_compress(&dir.path().join("other"), &other).unwrap();
+        fs::copy(&other, a.join("raw/Default/Bookmarks.zst")).unwrap();
         assert!(space.extract_chrome(&a, &dir.path().join("r2")).is_err());
+        // Packing again is a no-op.
+        assert_eq!(space.pack_chrome(&b).unwrap()["bytes_packed_now"], 0);
     }
 
     #[test]
-    fn older_chrome_imports_move_to_blobs_and_keep_decoded_json_that_differs() {
+    fn older_chrome_imports_are_compressed_in_place_and_keep_decoded_json_that_differs() {
         let dir = crate::testdir::tempdir().unwrap();
         let space = Space::create(&dir.path().join("sp"), None).unwrap();
         let a = fake_chrome_import(&space, "2026-11-30T10-00-00", &bookmarks_with("https://a.example/"));
         let b = fake_chrome_import(&space, "2026-11-30T11-00-00", &bookmarks_with("https://b.example/"));
-        // The layout before the blob store: decoded JSON next to raw/ in data/.
+        // The first layout: plain raw/ with decoded JSON next to it in data/.
         for s in [&a, &b] {
             let t = dir.path().join("t").join(s.file_name().unwrap());
             space.redecode(s, &t).unwrap();
@@ -5559,13 +5674,52 @@ mod tests {
         fs::write(&f, fs::read_to_string(&f).unwrap() + "{\"url\":\"https://extra.example/\"}\n").unwrap();
         let marked = space.migrate_chrome(true).unwrap();
         assert_eq!(marked.len(), 2);
-        assert!(a.join("raw").is_dir(), "mark changes nothing");
+        assert!(a.join("raw/Local State").is_file(), "mark changes nothing");
         let r = space.migrate_chrome(false).unwrap();
-        assert!(!a.join("profiles").exists() && !a.join("raw").exists(), "{r:?}");
-        assert!(b.join("profiles").is_dir() && !b.join("raw").exists(), "differing decoded JSON is kept");
+        assert!(!a.join("profiles").exists() && a.join("raw/Local State.zst").is_file() && !a.join("raw/Local State").exists(), "{r:?}");
+        assert!(b.join("profiles").is_dir() && b.join("raw/Default/Bookmarks.zst").is_file(), "differing decoded JSON is kept");
         assert_eq!(r[1]["difference_count"], 1, "{r:?}");
         assert_eq!(space.decoded(&b).unwrap(), b, "b keeps decoding from its stored JSON");
-        assert_eq!(count_files(&space.blobs_dir()), 4);
+        assert!(space.migrate_chrome(false).unwrap().iter().all(|x| x["pack"].is_null()), "nothing left to pack");
+    }
+
+    #[test]
+    fn imports_stored_in_data_blobs_move_back_into_their_own_raw_tree() {
+        let dir = crate::testdir::tempdir().unwrap();
+        let space = Space::create(&dir.path().join("sp"), None).unwrap();
+        let a = fake_chrome_import(&space, "2026-11-30T10-00-00", &bookmarks_with("https://a.example/"));
+        let b = fake_chrome_import(&space, "2026-11-30T11-00-00", &bookmarks_with("https://b.example/"));
+        // The blob layout of the previous version: raw files once in data/blobs, files.json per import.
+        for s in [&a, &b] {
+            let mut files = Vec::new();
+            for rel in ["Local State", "Default/Bookmarks", "Default/Preferences"] {
+                let (size, sha) = hash_file(&s.join("raw").join(rel)).unwrap();
+                let blob = space.blob_path(&sha);
+                fs::create_dir_all(blob.parent().unwrap()).unwrap();
+                zstd_compress(&s.join("raw").join(rel), &blob).unwrap();
+                files.push(json!({"path": rel, "size": size, "sha256": sha}));
+            }
+            fs::write(s.join("files.json"), serde_json::to_vec(&json!({"format": "ownurls.files.v1", "files": files})).unwrap()).unwrap();
+            fs::remove_dir_all(s.join("raw")).unwrap();
+        }
+        // An unrelated blob that no import refers to is never deleted.
+        let stray = space.blobs_dir().join("ff").join(format!("{}.zst", "f".repeat(64)));
+        fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        fs::write(&stray, b"x").unwrap();
+        assert_eq!(count_files(&space.blobs_dir()), 5);
+        // Readable before migrating too.
+        assert_eq!(fs::read_to_string(space.raw_file(&a, "Default/Bookmarks").unwrap().unwrap()).unwrap(), bookmarks_with("https://a.example/"));
+        let r = space.migrate_chrome(false).unwrap();
+        for s in [&a, &b] {
+            assert_eq!(count_files(&s.join("raw")), 3, "{r:?}");
+            assert!(!s.join("files.json").exists());
+        }
+        let last = r.last().unwrap();
+        assert_eq!(last["blobs_removed"], 4, "{r:?}");
+        assert!(stray.is_file(), "a blob not held by any raw/ stays");
+        let out = dir.path().join("x");
+        space.extract_chrome(&b, &out).unwrap();
+        assert_eq!(fs::read_to_string(out.join("raw/Default/Bookmarks")).unwrap(), bookmarks_with("https://b.example/"));
     }
 
     #[test]

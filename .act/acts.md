@@ -9,6 +9,7 @@
   - [ ] `act40` Measure whether Android Chrome syncs all its tabs #status/open
   - [ ] `act39` Export consolidated windows and tab groups as an ownurls bookmarks folder #status/open
   - [x] `act38` Compress raw Chrome sources (History and other databases) like Session Buddy ones #status/closed
+    - [ ] `act46` Keep raw Chrome files as a readable raw/**.zst tree per import instead of blobs #status/open
   - [x] `act37` Store Session Buddy sources compressed as .zst (lossless, verified by sha256) #status/closed
   - [ ] `act36` Consolidate: clean windows, tab groups and tabs with history; remove duplicate tabs #status/open
   - [x] `act35` Icons, Journeys, tabs from History, merged searches, identical-data dedup #status/closed
@@ -267,6 +268,10 @@
 - 2026-11-29T18:07:37+02 #actor/actor01 created title="Run ownurls without arguments: serve the default space, with a Windows tray icon as acknowledgement"
 - 2026-11-29T18:07:37+02 #actor/actor01 moved parent="act01"
 
+### act46
+- 2026-11-30T16:49:08+02 #actor/actor01 created title="Keep raw Chrome files as a readable raw/**.zst tree per import instead of blobs"
+- 2026-11-30T16:49:08+02 #actor/actor01 moved parent="act38"
+
 ## Graph
 
 | Relation | From | To |
@@ -315,6 +320,7 @@
 | `contains` | `act17` | `act19` |
 | `contains` | `act17` | `act20` |
 | `contains` | `act17` | `act21` |
+| `contains` | `act38` | `act46` |
 
 ```mermaid
 flowchart LR
@@ -363,6 +369,7 @@ flowchart LR
   act43["act43 Check the user's own Tab Tracker (vaultmark) and Session Voyeur extensions as sources or helpers"]
   act44["act44 Prepare ownurls for a public release: no personal servers, paths or private context"]
   act45["act45 Run ownurls without arguments: serve the default space, with a Windows tray icon as acknowledgement"]
+  act46["act46 Keep raw Chrome files as a readable raw/**.zst tree per import instead of blobs"]
   act01 -->|contains| act02
   act01 -->|contains| act03
   act01 -->|contains| act04
@@ -407,4 +414,5 @@ flowchart LR
   act17 -->|contains| act19
   act17 -->|contains| act20
   act17 -->|contains| act21
+  act38 -->|contains| act46
 ```

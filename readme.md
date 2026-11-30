@@ -86,24 +86,24 @@ side is damaged. rsync copies hard-linked files as separate files unless you add
 
 ```text
 <space>/data/space.json
-<space>/data/blobs/<ab>/<sha256>.zst                 every distinct raw Chrome file once, zstd
-<space>/data/sources/chrome/<stamp>/                 one Chrome import: manifest.json + files.json (path -> sha256)
+<space>/data/sources/chrome/<stamp>/manifest.json   one Chrome import: every file with size, mtime, sha256
+<space>/data/sources/chrome/<stamp>/raw/**.zst       its raw files in Chrome's own layout, each one zstd file
 <space>/data/sources/session-buddy/<sha12>-<name>/   one backup, verbatim as .zst; identical files are skipped
 <space>/cache/index.sqlite                           moments + searchable items (FTS5); derived
 <space>/cache/decoded/chrome/<stamp>/                decoded JSON of the newest import; derived from the raw files
 ```
 
-- **Chrome imports are content-addressed.** A file that didn't change since an earlier import (about
-  half of each import) adds nothing; changed files add their compressed size. Each blob is kept only
-  after it decompresses to the same SHA-256, which is also checked against the manifest recorded at
-  import time. A plain `rsync` of `data/` therefore sends only new content.
-- **`space extract <space> <stamp> <dir>`** restores an import's original files (`manifest.json` +
-  `raw/`, laid out like Chrome's user-data dir), byte-identical.
+- **Readable without ownurls.** Every import folder stands alone: `raw/Default/History.zst` is
+  Chrome's `Default/History`, compressed. `zstd -d -r raw/` gives back the original files and
+  `sha256sum` checks them against `manifest.json`. Each file is compressed only after it matches the
+  SHA-256 recorded at import time, and the original is removed only after the `.zst` decompresses to
+  the same bytes. About 37 MB per import (from about 180 MB).
+- **`space extract <space> <stamp> <dir>`** does the same in one step, with the checks.
 - **Decoded JSON is derived**, so it lives in `cache/`: kept for the newest import, regenerated from
   the blobs for older ones when the index is rebuilt.
-- **`space gc`** moves imports from before the blob store into it. Their stored decoded JSON is
-  removed only when decoding the raw files again gives identical output; otherwise it stays in
-  `data/` and gc lists the differences.
+- **`space gc`** brings imports stored by earlier versions to this layout (plain `raw/` files, or
+  `data/blobs/` + `files.json`). Their stored decoded JSON is removed only when decoding the raw
+  files again gives identical output; otherwise it stays in `data/` and gc lists the differences.
 
 - **Moments:** what was open at a point in time, in one format (windows → groups → tabs → history). Sources are Chrome session files, Chrome's synced other devices, and Session Buddy snapshots and collections. They're deduplicated by ID across backups.
 - **Items:** searchable records: navigations, closed tabs, saved-group tabs, bookmarks, history URLs and collection links. Each URL also gets one `seen` record: first/last time and how many moments it appeared in.
