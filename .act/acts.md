@@ -8,7 +8,7 @@
   - [ ] `act41` Raw model as url rows; tree and views are pivots with lifecycle (opened, closed, deleted) #status/open
   - [ ] `act40` Measure whether Android Chrome syncs all its tabs #status/open
   - [ ] `act39` Export consolidated windows and tab groups as an ownurls bookmarks folder #status/open
-  - [ ] `act38` Compress raw Chrome sources (History and other databases) like Session Buddy ones #status/open
+  - [x] `act38` Compress raw Chrome sources (History and other databases) like Session Buddy ones #status/closed
   - [x] `act37` Store Session Buddy sources compressed as .zst (lossless, verified by sha256) #status/closed
   - [ ] `act36` Consolidate: clean windows, tab groups and tabs with history; remove duplicate tabs #status/open
   - [x] `act35` Icons, Journeys, tabs from History, merged searches, identical-data dedup #status/closed
@@ -236,6 +236,7 @@
 ### act38
 - 2026-11-29T11:23:58+02 #actor/actor01 created title="Compress raw Chrome sources (History and other databases) like Session Buddy ones"
 - 2026-11-29T11:23:58+02 #actor/actor01 moved parent="act01"
+- 2026-11-30T14:45:33+02 #actor/actor01 closed reason="Migrated the real space: data/ 1.2 GB -> 304 MB, all blobs sha256-verified, extract and reindex checked (43 sources, 117,754 items); commit 45957c0"
 
 ### act39
 - 2026-11-29T11:27:49+02 #actor/actor01 created title="Export consolidated windows and tab groups as an ownurls bookmarks folder"
