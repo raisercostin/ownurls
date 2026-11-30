@@ -9,7 +9,7 @@
   - [ ] `act40` Measure whether Android Chrome syncs all its tabs #status/open
   - [ ] `act39` Export consolidated windows and tab groups as an ownurls bookmarks folder #status/open
   - [x] `act38` Compress raw Chrome sources (History and other databases) like Session Buddy ones #status/closed
-    - [ ] `act46` Keep raw Chrome files as a readable raw/**.zst tree per import instead of blobs #status/open
+    - [x] `act46` Keep raw Chrome files as a readable raw/**.zst tree per import instead of blobs #status/closed
   - [x] `act37` Store Session Buddy sources compressed as .zst (lossless, verified by sha256) #status/closed
   - [ ] `act36` Consolidate: clean windows, tab groups and tabs with history; remove duplicate tabs #status/open
   - [x] `act35` Icons, Journeys, tabs from History, merged searches, identical-data dedup #status/closed
@@ -271,6 +271,7 @@
 ### act46
 - 2026-11-30T16:49:08+02 #actor/actor01 created title="Keep raw Chrome files as a readable raw/**.zst tree per import instead of blobs"
 - 2026-11-30T16:49:08+02 #actor/actor01 moved parent="act38"
+- 2026-11-30T16:55:24+02 #actor/actor01 closed reason="Real space converted: 823 raw files back in per-import raw/**.zst (208 MB), data/blobs removed, every import extracted with sha256 checked, reindex 43 sources / 5,163 moments / 117,754 items; commit 1556f67"
 
 ## Graph
 
