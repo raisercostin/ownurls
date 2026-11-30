@@ -39,3 +39,18 @@ History 43 (26), Bookmarks 20 (0.2), Bookmarks.bak 20 (20). The rest are files c
 - Keep decoded JSON in data/: it is fully derived from raw/ (half of every import).
 - Delta-encode slightly changed files (zstd --patch-from, chunking like restic/borg): more saving on
   Bookmarks/History, but a chain of dependent files; later, if compressed blobs are still too big.
+
+## Result (2026-11-30, real space)
+
+- `space gc` packed all 6 imports: 1062 MB of raw files -> 133 MB of new blobs (each import adds
+  7-27 MB). `data/` went from 1.2 GB to 304 MB (blobs 128 MB, chrome manifests + kept decoded JSON
+  137 MB, Session Buddy 40 MB).
+- Decoded JSON of 4 imports was identical when decoded again and moved out of data/. The 2 oldest
+  imports keep theirs: they were decoded by an older decoder, so the new decode has more tables
+  (history_*, favicons, shortcuts, top sites) and bigger session files; 0 files only in the stored
+  copy, and a checked session file is fully contained in the new decode.
+- `space extract` of the oldest import restored 107 files, sizes and sha256 checked.
+- Reindex from the blob store: 43 sources, 117,754 items (same). Moments 5,163 instead of 5,165:
+  a synced device's unreferenced tabs were ordered by HashMap iteration on ties, so an identical
+  device state sometimes looked like a variant. Fixed with the tab id as tie-breaker (test
+  `a_synced_device_state_always_gives_the_same_moment`); no content was missing.

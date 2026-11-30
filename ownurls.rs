@@ -3900,12 +3900,15 @@ pub fn sync_devices(pdir: &Path, chains: Option<&HistoryChains>) -> Vec<SyncDevi
             })
             .collect();
         // Tab records the window list does not reference (phones keep many): shown, never dropped.
-        let mut loose: Vec<MTab> = tabs.iter().filter(|((t, id), _)| t == &tag && !used.contains(id)).map(|(_, t)| sync_tab(t, chains)).collect();
+        let mut loose: Vec<(i64, MTab)> = tabs.iter().filter(|((t, id), _)| t == &tag && !used.contains(id)).map(|((_, id), t)| (*id, sync_tab(t, chains))).collect();
         let unreferenced_tabs = loose.len();
         let mut windows = windows;
         if !loose.is_empty() {
+            // Newest first; the tab id breaks ties so the same input always gives the same moment
+            // (HashMap order would make identical device states look like variants).
             let last = |t: &MTab| t.history.iter().filter_map(|n| n.time.clone()).max().unwrap_or_default();
-            loose.sort_by_key(|t| std::cmp::Reverse(last(t)));
+            loose.sort_by_cached_key(|(id, t)| (std::cmp::Reverse(last(t)), *id));
+            let loose: Vec<MTab> = loose.into_iter().map(|(_, t)| t).collect();
             windows.push(MWindow { id: "unreferenced".into(), name: None, state: Some("tab records not in the device's window list (older or closed tabs)".into()), groups: Vec::new(), tabs: loose });
         }
         out.push(SyncDevice { name: s(h, "3").to_string(), device_type: kind(h["4"].as_i64().unwrap_or(0)), modified: h["6"].as_i64().and_then(ms_to_iso), tag, windows, unreferenced_tabs });
@@ -4564,7 +4567,7 @@ impl Space {
                 r["decoded"] = json!("identical when decoded again from raw: removed from data/ (regenerated in cache/)");
             } else if has_decoded {
                 r["decoded"] = json!("kept in data/: decoding again gives other output");
-                r["differences"] = json!(differences.iter().take(20).collect::<Vec<_>>());
+                r["differences"] = json!(differences);
                 r["difference_count"] = json!(differences.len());
             }
             out.push(r);
@@ -5308,7 +5311,7 @@ pub fn gc_text(r: &Value) -> String {
         if let Some(d) = x["decoded"].as_str() {
             s += &format!("  decoded JSON ({}): {d}\n", mb(&x["decoded_bytes"]));
         }
-        for d in x["differences"].as_array().into_iter().flatten() {
+        for d in x["differences"].as_array().into_iter().flatten().take(20) {
             s += &format!("    {}\n", d.as_str().unwrap_or(""));
         }
         if x["difference_count"].as_u64().unwrap_or(0) > 20 {
@@ -5563,6 +5566,23 @@ mod tests {
         assert_eq!(r[1]["difference_count"], 1, "{r:?}");
         assert_eq!(space.decoded(&b).unwrap(), b, "b keeps decoding from its stored JSON");
         assert_eq!(count_files(&space.blobs_dir()), 4);
+    }
+
+    #[test]
+    fn a_synced_device_state_always_gives_the_same_moment() {
+        let dir = crate::testdir::tempdir().unwrap();
+        let header = json!({"key": "sessions-dt-h", "decoded": {"1": "dev", "2": {"2": [], "3": "Phone", "4": 6, "6": 1700000000000i64}}});
+        let mut lines = vec![header.to_string()];
+        // Unreferenced tabs without times: only the tab id can order them.
+        for id in 1..=40 {
+            lines.push(json!({"key": format!("sessions-dt-t{id}"), "decoded": {"1": "dev", "3": {"1": id, "7": [{"2": format!("https://t{id}.example/")}]}}}).to_string());
+        }
+        fs::write(dir.path().join("sync_url_entries.jsonl"), lines.join("\n")).unwrap();
+        let once = || serde_json::to_string(&sync_devices(dir.path(), None)[0].windows).unwrap();
+        let first = once();
+        for _ in 0..5 {
+            assert_eq!(once(), first);
+        }
     }
 
     #[test]
