@@ -1018,12 +1018,34 @@ pub mod backup {
             return (format!("no successful backup yet to {}", t.to), true);
         };
         let days = (chrono::Utc::now() - last.with_timezone(&chrono::Utc)).num_days();
-        let when = match days {
+        let ago = match days {
             0 => "today".to_string(),
             1 => "yesterday".to_string(),
             d => format!("{d} days ago"),
         };
-        (format!("last backup {when} to {}", t.to), days >= REMIND_AFTER_DAYS)
+        let at = last.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M");
+        let (files, bytes) = pending(space, last.into());
+        let todo = if files == 0 { "everything backed up".to_string() } else { format!("not backed up: {files} files, {:.1} MB", bytes as f64 / 1e6) };
+        (format!("last backup {at} ({ago}), {todo}; to {}", t.to), days >= REMIND_AFTER_DAYS || (files > 0 && days >= 1))
+    }
+
+    /// Files in data/ added or changed after `since` (the last successful backup): what the next
+    /// backup copies. From file times only (no reading, no network): about a thousand stats.
+    pub fn pending(space: &Path, since: std::time::SystemTime) -> (usize, u64) {
+        let (mut files, mut bytes) = (0, 0);
+        let mut stack = vec![space.join("data")];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let Ok(m) = e.metadata() else { continue };
+                if m.is_dir() {
+                    stack.push(e.path());
+                } else if m.modified().is_ok_and(|t| t > since) {
+                    files += 1;
+                    bytes += m.len();
+                }
+            }
+        }
+        (files, bytes)
     }
 
     /// `E:/x` or `E:\x` -> `/e/x` for the MSYS rsync on Windows; other paths unchanged.
@@ -7521,10 +7543,7 @@ fn run_job(root: &std::path::Path, kind: &str) -> Result<String> {
             anyhow::bail!("no backup destination yet: run `ownurls space backup --to <user@host:dir | dir>` once (it is remembered)");
         }
         let o = crate::backup::Options { to: None, rsh: None, rsync_path: None, mirror: false, yes: false, dry_run: false };
-        let r = crate::backup::run(root, &o)?;
-        #[cfg(windows)]
-        crate::tray::set_backup(&crate::backup::age(root).0);
-        return Ok(r);
+        return crate::backup::run(root, &o);
     }
     let sp = Space::open_synced(root)?;
     let summary = if kind == "chrome" {
@@ -7728,7 +7747,7 @@ pub fn serve(space_root: &std::path::Path, opts: &ServeOptions) -> Result<()> {
     let (backup_age, remind) = crate::backup::age(space_root);
     eprintln!("ownurls: {backup_age}");
     #[cfg(windows)]
-    crate::tray::set_backup(&backup_age);
+    crate::tray::set_backup_space(space_root);
     if opts.tray {
         crate::activity::start(Some(url.clone()), space_root.display().to_string().replace('\\', "/"));
     }
@@ -8183,12 +8202,12 @@ mod tray {
     }
     static STATE: OnceLock<State> = OnceLock::new();
     static HWND: AtomicUsize = AtomicUsize::new(0);
-    /// "last backup 3 days ago to ...": a menu line.
-    static BACKUP: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    /// The space whose backup state the menu shows (serve sets it); computed when the menu opens.
+    static BACKUP_SPACE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
-    pub fn set_backup(s: &str) {
-        if let Ok(mut g) = BACKUP.lock() {
-            *g = s.to_string();
+    pub fn set_backup_space(space: &std::path::Path) {
+        if let Ok(mut g) = BACKUP_SPACE.lock() {
+            *g = Some(space.to_path_buf());
         }
     }
 
@@ -8341,9 +8360,12 @@ mod tray {
                 AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&s).as_ptr());
             }
             AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&format!("Space: {}", st.space)).as_ptr());
-            let b = BACKUP.lock().map(|b| b.clone()).unwrap_or_default();
-            if !b.is_empty() {
-                AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&format!("Backup: {b}")).as_ptr());
+            let space = BACKUP_SPACE.lock().ok().and_then(|g| g.clone());
+            if let Some(space) = space {
+                let (b, _) = crate::backup::age(&space);
+                // A long destination would make the menu very wide: the line before "; to" is enough.
+                let short = b.split("; to ").next().unwrap_or(&b);
+                AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&format!("Backup: {short}")).as_ptr());
             }
             AppendMenuW(m, MF_STRING | MF_GRAYED, 0, wide(&format!("Version: {}", crate::full_version())).as_ptr());
             AppendMenuW(m, MF_SEPARATOR, 0, null());
