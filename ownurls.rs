@@ -4339,7 +4339,7 @@ impl Space {
             return Ok((id, false, json!({})));
         }
         fs::rename(&tmp, &dir)?;
-        let meta = json!({"kind": "session-buddy", "file": name, "sha256": sha, "origin": file.to_string_lossy(), "imported_at": now()});
+        let meta = json!({"kind": "session-buddy", "file": name, "sha256": sha, "origin": std::path::absolute(file).unwrap_or(file.to_path_buf()).to_string_lossy().replace('\\', "/"), "imported_at": now()});
         fs::write(dir.join("source.json"), serde_json::to_string_pretty(&meta)?)?;
         compress_archived(&dir.join(&name), &sha)?;
         let stats = index_sb(&mut self.connect()?, &id, &dir)?;
@@ -6574,11 +6574,33 @@ pub fn sources(c: &Connection) -> Result<Value> {
     let mut st = c.prepare("SELECT id, kind, label, imported_at, origin, sha256, stats FROM sources ORDER BY imported_at")?;
     let rows: Vec<Value> = st
         .query_map([], |r| {
-            Ok(json!({"id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "label": r.get::<_, Option<String>>(2)?, "imported_at": r.get::<_, Option<String>>(3)?,
-                "origin": r.get::<_, Option<String>>(4)?, "sha256": r.get::<_, Option<String>>(5)?, "stats": r.get::<_, Option<String>>(6)?.and_then(|s| serde_json::from_str::<Value>(&s).ok())}))
+            let kind = r.get::<_, String>(1)?;
+            let origin = r.get::<_, Option<String>>(4)?;
+            Ok(json!({"id": r.get::<_, String>(0)?, "kind": kind, "label": r.get::<_, Option<String>>(2)?, "imported_at": r.get::<_, Option<String>>(3)?,
+                "origin_state": origin_state(&kind, origin.as_deref()),
+                "origin": origin, "sha256": r.get::<_, Option<String>>(5)?, "stats": r.get::<_, Option<String>>(6)?.and_then(|s| serde_json::from_str::<Value>(&s).ok())}))
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(json!(rows))
+}
+
+/// Where the original of a source is now (only whether it exists: comparing contents is `space verify`):
+/// "live" (a snapshot of Chrome: the space owns the copy), "gone" (the space holds the only copy),
+/// "present" (the original file is still at its path), "unknown" (imported by a relative name).
+fn origin_state(kind: &str, origin: Option<&str>) -> &'static str {
+    if kind == "chrome" {
+        return "live";
+    }
+    match origin.map(Path::new) {
+        Some(p) if p.is_absolute() => {
+            if p.exists() {
+                "present"
+            } else {
+                "gone"
+            }
+        }
+        _ => "unknown",
+    }
 }
 
 #[cfg(test)]
@@ -6588,6 +6610,19 @@ mod tests {
     const SB: &str = r#"{"format":"nxs.json.v2","collections":[{"id":"c1","created":1757147913421,"title":"all","folders":[{"id":"w1","state":"maximized","links":[{"url":"https://a.example/","title":"A","groupId":7,"id":"x"}]}]}],
       "history":[{"id":1,"created":1757146938734,"type":"snapshot-scheduled","windows":[{"id":5,"tabs":[{"url":"https://a.example/","title":"A","active":true,"id":1},{"url":"https://b.example/x","title":"Bee","groupId":-1,"id":2}]}]},
                  {"id":2,"created":1757146999000,"type":"browser-closed","windows":[{"id":5,"tabs":[{"url":"https://b.example/x","title":"Bee","id":2}]}]}]}"#;
+
+    #[test]
+    fn a_source_is_owned_when_its_original_is_gone() {
+        let dir = crate::testdir::tempdir().unwrap();
+        let f = dir.path().join("backup.json");
+        fs::write(&f, "{}").unwrap();
+        let p = f.to_string_lossy().into_owned();
+        assert_eq!(origin_state("session-buddy", Some(&p)), "present");
+        fs::remove_file(&f).unwrap();
+        assert_eq!(origin_state("session-buddy", Some(&p)), "gone");
+        assert_eq!(origin_state("session-buddy", Some("backup.json")), "unknown", "relative name");
+        assert_eq!(origin_state("chrome", Some("C:/Users/x/AppData/Local/Google/Chrome/User Data")), "live");
+    }
 
     #[test]
     fn session_buddy_v1_backups_with_byte_order_marks_are_indexed() {
@@ -7821,7 +7856,7 @@ nav button.on{color:var(--fg);background:var(--chip)}input,select{font:inherit;p
 .empty{color:var(--muted);padding:24px 16px}a{color:var(--accent)}
 @media (max-width:760px){main{grid-template-columns:1fr;grid-template-rows:40% 60%}#list{border-right:0;border-bottom:1px solid var(--line)}}
 </style></head><body>
-<header><h1 id="name">ownurls</h1><nav><button id="tSpace" class="on">Space</button><button id="tSearch">Search</button><button id="tMoments">Moments</button><button id="tSources">Sources</button></nav>
+<header><h1 id="name">ownurls</h1><nav><button id="tSpace" class="on">Space</button><button id="tSearch">Search</button><button id="tMoments">Moments</button><button id="tSources">Sources<span id="nSources" class="m"></span></button></nav>
 <input id="q" placeholder="Search urls, titles, groups, folders…" autofocus>
 <span id="treeCtl"><select id="mode" title="Filter hides non-matching nodes; Find keeps the tree and steps through matches"><option value="filter">filter tree</option><option value="find">find in tree</option></select>
 <button class=b id="prevM" title="previous match">‹</button><span id="mpos" class=m></span><button class=b id="nextM" title="next match (Enter)">›</button></span>
@@ -7958,9 +7993,19 @@ function dupLine(d){if(!d)return'';const i=d.items,m=d.moments,f=d.files;
  · moments: <b>${m.base}</b> base · <span class=mir>${m.mirror} mirror</span>${d.moments_same_id_other_content?` · <span class=warn>${d.moments_same_id_other_content} same id, other content (kept as variants)</span>`:''}
  ${d.visits&&d.visits.new!=null?` · visits: <b>${d.visits.new}</b> new · <span class=mir>${d.visits.already_held} already held</span>`:''}
  · files: <span class=mir>${f.mirror} mirror (${(f.mirror_bytes/1e6).toFixed(1)} MB, ${f.mirror_linked} linked)</span>${f.base_with_mirrors?` · base for ${f.base_with_mirrors}`:''}</div>`}
-async function sourcesView(){const r=await api('/api/sources');$('#chips').innerHTML=`<span class=m>${r.stats?r.stats.moments+' moments · '+r.stats.items+' items':''}</span>`;
+function originLine(s){const o=esc(s.origin||'');
+ if(s.origin_state==='live')return `<div class=m><span class=dup>owned</span> · a snapshot of Chrome (${o})</div>`;
+ if(s.origin_state==='gone')return `<div class=m><span class=dup>owned</span> · the original (${o}) is no longer there: the space holds the only copy</div>`;
+ if(s.origin_state==='present')return `<div class=m><span class=mir>original still at ${o}</span> · safe to delete once <code>ownurls space verify</code> says SAFE TO DELETE</div>`;
+ return `<div class=m>imported from ${o||'?'} (relative name: where the original is now is unknown)</div>`}
+function countSources(list){const by={};for(const s of list)by[s.kind]=(by[s.kind]||0)+1;
+ const owned=list.filter(s=>s.origin_state==='gone'||s.origin_state==='live').length,present=list.filter(s=>s.origin_state==='present').length;
+ $('#nSources').textContent=' ('+list.length+')';
+ return `${list.length} sources (${Object.entries(by).map(([k,n])=>n+' '+k).join(', ')}) · <span class=dup>${owned} owned</span>${present?` · <span class=mir>${present} originals still on disk</span>`:''}`}
+api('/api/sources').then(r=>r.sources&&countSources(r.sources)).catch(()=>{});
+async function sourcesView(){const r=await api('/api/sources');$('#chips').innerHTML=`<span class=m>${countSources(r.sources)}${r.stats?' · '+r.stats.moments+' moments · '+r.stats.items+' items':''}</span>`;
  const dups=Object.fromEntries((r.dups||[]).map(d=>[d.source,d]));
- $('#list').innerHTML=r.sources.map(s=>`<div class=row data-id="${esc(s.id)}"><div class=t><span class=k>${esc(s.kind)}</span>${esc(s.label)}</div><div class=m>${day(s.imported_at)} · ${esc(JSON.stringify(s.stats))}</div>${dupLine(dups[s.id])}<div class=u>kept in the space at <b>sources/${esc(s.id)}/</b>${s.sha256?' · sha256 '+s.sha256.slice(0,16)+'…':''}</div><div class=m>imported from ${esc(s.origin)} (the original is no longer needed once <code>space verify</code> says SAFE TO DELETE)</div></div>`).join('')||'<div class=empty>No sources yet.</div>';
+ $('#list').innerHTML=r.sources.map(s=>`<div class=row data-id="${esc(s.id)}"><div class=t><span class=k>${esc(s.kind)}</span>${esc(s.label)}</div><div class=m>${day(s.imported_at)} · ${esc(JSON.stringify(s.stats))}</div>${dupLine(dups[s.id])}<div class=u>kept in the space at <b>sources/${esc(s.id)}/</b>${s.sha256?' · sha256 '+s.sha256.slice(0,16)+'…':''}</div>${originLine(s)}</div>`).join('')||'<div class=empty>No sources yet.</div>';
  $('#detail').innerHTML='<div class=empty>Sources are kept verbatim under sources/; the index is rebuilt from them with <code>ownurls space reindex</code>. Identical records are stored once: the first source holding one is its <b>base</b>, every other source holding it is a <b>mirror</b>. <code>ownurls space gc --mark</code> records identical files; <code>space gc</code> also hard-links them. Select a source to see its mirrors.</div>';
  $('#list').querySelectorAll('.row').forEach(el=>el.onclick=()=>{sel(el);sourceDetail(el.dataset.id)})}
 async function sourceDetail(id){const d=await api('/api/source',{id});
