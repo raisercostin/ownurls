@@ -1,6 +1,7 @@
 # Acts
 
 - [ ] `act01` Lossless Chrome browser-state import in Rust #status/open
+  - [ ] `act50` Page buttons: snapshot Chrome now and scan for new Session Buddy backups #status/open
   - [x] `act48` CLI: default space everywhere, import chrome or <file|dir> by content, advanced for tools #status/closed
   - [ ] `act47` Log in the web page and a log file, for ownurls started from a shortcut or at login #status/open
   - [x] `act45` Run ownurls without arguments: serve the default space, with a Windows tray icon as acknowledgement #status/closed
@@ -290,6 +291,10 @@
 - 2026-12-01T12:13:16+02 #actor/actor01 created title="Rewrite the history with git filter-repo before publishing"
 - 2026-12-01T12:13:16+02 #actor/actor01 moved parent="act44"
 
+### act50
+- 2026-12-01T12:41:42+02 #actor/actor01 created title="Page buttons: snapshot Chrome now and scan for new Session Buddy backups"
+- 2026-12-01T12:41:42+02 #actor/actor01 moved parent="act01"
+
 ## Graph
 
 | Relation | From | To |
@@ -336,6 +341,7 @@
 | `contains` | `act01` | `act45` |
 | `contains` | `act01` | `act47` |
 | `contains` | `act01` | `act48` |
+| `contains` | `act01` | `act50` |
 | `contains` | `act17` | `act18` |
 | `contains` | `act17` | `act19` |
 | `contains` | `act17` | `act20` |
@@ -394,6 +400,7 @@ flowchart LR
   act47["act47 Log in the web page and a log file, for ownurls started from a shortcut or at login"]
   act48["act48 CLI: default space everywhere, import chrome or <file|dir> by content, advanced for tools"]
   act49["act49 Rewrite the history with git filter-repo before publishing"]
+  act50["act50 Page buttons: snapshot Chrome now and scan for new Session Buddy backups"]
   act01 -->|contains| act02
   act01 -->|contains| act03
   act01 -->|contains| act04
@@ -436,6 +443,7 @@ flowchart LR
   act01 -->|contains| act45
   act01 -->|contains| act47
   act01 -->|contains| act48
+  act01 -->|contains| act50
   act17 -->|contains| act18
   act17 -->|contains| act19
   act17 -->|contains| act20

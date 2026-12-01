@@ -35,6 +35,7 @@ ownurls import chrome                     # this user's Chrome, all profiles (al
 ownurls import chrome --profile "Profile 10"
 ownurls import ~/Downloads/backup.json    # recognised by content: a Session Buddy backup,
 ownurls import ~/Downloads                #   a folder of them, a Chrome user-data or profile folder
+ownurls import session-buddy              # new backups in ~/Downloads and the folders imported from before
 ownurls                                   # serve the default space on http://127.0.0.1:8765/ (tray icon)
 ownurls space stats                       # counts of sources, moments and items
 ownurls space verify ~/Downloads/*session-buddy*.json   # are the originals fully held? (safe to delete)
@@ -57,6 +58,13 @@ Paths work in both styles on Windows (`E:/x`, `E:\x`, Git Bash `/e/x`).
 
 **`ownurls` with no command serves the default space** on http://127.0.0.1:8765/. Started again
 while it runs, it opens the browser on the running one instead of failing.
+
+**Import from the page:** **Snapshot Chrome** imports this user's Chrome (all profiles) into the
+space; **Scan Session Buddy** looks for backups in `~/Downloads` and in every folder you imported
+backups from (remembered in the user config as `session_buddy_dirs`), and imports the ones the space
+doesn't hold yet (compared by sha256, so renamed copies are skipped too). Each runs in the
+background, one at a time; the progress is in the log and the tray, and the page reloads its data
+when it is done.
 
 **The log** is at http://127.0.0.1:8765/log (linked from the page, also during an index rebuild) and
 in `%LOCALAPPDATA%/ownurls/logs/ownurls-<date>.log` (`$XDG_STATE_HOME` or `~/.local/state` elsewhere;

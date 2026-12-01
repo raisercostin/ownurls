@@ -238,15 +238,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Import into a space: `import chrome` (this user's Chrome, standard location) or
+    /// Import into a space: `import chrome` (this user's Chrome, standard location),
+    /// `import session-buddy` (new backups in Downloads and remembered folders) or
     /// `import <file|dir>...` (each one recognised by its content).
     ///
     /// Recognised: a Session Buddy backup (nxs.json), a Chrome user-data folder (has `Local State`),
     /// a Chrome profile folder (has `Preferences`, inside a user-data folder), and a folder holding
     /// Session Buddy backups. Everything is checked before anything is imported.
     Import {
-        /// `chrome` (the default), or files and folders.
-        #[arg(value_name = "chrome|FILE|DIR")]
+        /// `chrome` (the default), `session-buddy`, or files and folders.
+        #[arg(value_name = "chrome|session-buddy|FILE|DIR")]
         what: Vec<String>,
         /// Only these Chrome profiles (directory like "Profile 10" or display name). Repeatable.
         #[arg(long = "profile")]
@@ -505,16 +506,25 @@ fn run(cli: Cli) -> Result<()> {
 fn import(cli: &Cli, what: &[String], profiles: &[String], space: Option<&Path>) -> Result<()> {
     let mut chrome: Vec<(PathBuf, Vec<String>)> = Vec::new();
     let mut session_buddy: Vec<PathBuf> = Vec::new();
+    let mut scan = false;
     let chrome_word = ["chrome".to_string()];
     for w in if what.is_empty() { &chrome_word[..] } else { what } {
         if w == "chrome" {
             chrome.push((user_data(cli)?, profiles.to_vec()));
             continue;
         }
+        if w == "session-buddy" {
+            scan = true;
+            continue;
+        }
         match detect::what(Path::new(w))? {
-            detect::Found::SessionBuddy(f) => session_buddy.push(f),
+            detect::Found::SessionBuddy(f) => {
+                f.parent().map(remember_session_buddy_dir);
+                session_buddy.push(f)
+            }
             detect::Found::SessionBuddyFolder(files) => {
                 eprintln!("ownurls: {w}: {} Session Buddy backups", files.len());
+                remember_session_buddy_dir(Path::new(w));
                 session_buddy.extend(files);
             }
             detect::Found::ChromeUserData(d) => chrome.push((d, profiles.to_vec())),
@@ -522,6 +532,11 @@ fn import(cli: &Cli, what: &[String], profiles: &[String], space: Option<&Path>)
         }
     }
     let sp = open_space(space)?;
+    if scan {
+        let (new, found, dirs) = scan_session_buddy(&sp)?;
+        eprintln!("ownurls: {}", scan_summary(new.len(), found, &dirs));
+        session_buddy.extend(new);
+    }
     for (user_data, profiles) in chrome {
         import_chrome(user_data, &profiles, Some(&sp), Path::new("snapshots"))?;
     }
@@ -603,6 +618,54 @@ fn write_extension(dir: &Path) -> Result<()> {
     extension::write(dir)?;
     println!("wrote {}; load it in chrome://extensions (Developer mode -> Load unpacked) in each profile", dir.display());
     Ok(())
+}
+
+/// Folders scanned for Session Buddy backups: the user's Downloads, plus the folders remembered in
+/// the user config (`session_buddy_dirs`; `import <file|dir>` adds the folder of each backup).
+fn session_buddy_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+        dirs.push(PathBuf::from(home).join("Downloads"));
+    }
+    for d in default_space::config()["session_buddy_dirs"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+        dirs.push(PathBuf::from(d));
+    }
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| d.is_dir() && seen.insert(std::path::absolute(d).unwrap_or(d.clone()).to_string_lossy().replace('\\', "/").to_lowercase()));
+    dirs
+}
+
+/// Remember a folder that held Session Buddy backups, for later scans (best effort, user config).
+fn remember_session_buddy_dir(dir: &Path) {
+    let Ok(abs) = std::path::absolute(dir) else { return };
+    let abs = abs.to_string_lossy().replace('\\', "/");
+    if default_space::config()["session_buddy_dirs"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str() == Some(abs.as_str()))) {
+        return;
+    }
+    default_space::update_config(|v| {
+        let mut a = v["session_buddy_dirs"].as_array().cloned().unwrap_or_default();
+        a.push(abs.into());
+        v["session_buddy_dirs"] = a.into();
+    });
+}
+
+/// `import session-buddy` and the page's Scan button: the backups in the scanned folders (top level)
+/// that the space doesn't hold yet. Returns (new files, backups found, folders scanned).
+fn scan_session_buddy(sp: &space::Space) -> Result<(Vec<PathBuf>, usize, Vec<PathBuf>)> {
+    let dirs = session_buddy_dirs();
+    let mut found = Vec::new();
+    for d in &dirs {
+        if let Ok(detect::Found::SessionBuddyFolder(files)) = detect::what(d) {
+            found.extend(files);
+        }
+    }
+    let new = sp.new_session_buddies(&found)?;
+    Ok((new, found.len(), dirs))
+}
+
+fn scan_summary(new: usize, found: usize, dirs: &[PathBuf]) -> String {
+    let dirs = dirs.iter().map(|d| d.display().to_string().replace(char::from(92), "/")).collect::<Vec<_>>().join(", ");
+    format!("{found} Session Buddy backups in {}; {new} new", if dirs.is_empty() { "no folder (none exists)".to_string() } else { dirs })
 }
 
 /// What a path given to `import` is, recognised by content (not by name).
@@ -4116,6 +4179,34 @@ impl Space {
         self.sources_dir().join("chrome")
     }
 
+    /// Of these Session Buddy files, the ones the space doesn't hold yet, by sha256 (each source
+    /// folder is named `<sha256[..12]>-<name>`). Hashes are remembered per path, size and mtime, so
+    /// a repeated scan reads only new or changed files.
+    pub fn new_session_buddies(&self, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        use std::sync::Mutex;
+        static HASHES: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
+        let held: std::collections::HashSet<String> =
+            fs::read_dir(self.sb_root()).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_string_lossy().split('-').next().map(str::to_string)).collect();
+        let mut out = Vec::new();
+        for f in files {
+            let m = fs::metadata(f).with_context(|| format!("read {}", f.display()))?;
+            let key = format!("{}|{}|{:?}", f.display(), m.len(), m.modified().ok());
+            let cached = HASHES.lock().unwrap().as_ref().and_then(|h| h.get(&key).cloned());
+            let sha = match cached {
+                Some(s) => s,
+                None => {
+                    let (_, s) = hash_file(f)?;
+                    HASHES.lock().unwrap().get_or_insert_with(Default::default).insert(key, s.clone());
+                    s
+                }
+            };
+            if !held.contains(&sha[..12]) {
+                out.push(f.clone());
+            }
+        }
+        Ok(out)
+    }
+
     fn sb_root(&self) -> PathBuf {
         self.sources_dir().join("session-buddy")
     }
@@ -6443,8 +6534,12 @@ mod tests {
         let space = Space::create(&dir.path().join("sp"), Some("t")).unwrap();
         let file = dir.path().join("backup.json");
         fs::write(&file, SB).unwrap();
+        let other = dir.path().join("other.json");
+        fs::write(&other, SB.replace("Bee", "Bea")).unwrap();
+        assert_eq!(space.new_session_buddies(&[file.clone(), other.clone()]).unwrap().len(), 2, "nothing held yet");
         let (id, added, stats) = space.add_session_buddy(&file).unwrap();
         assert!(added);
+        assert_eq!(space.new_session_buddies(&[file.clone(), other.clone()]).unwrap(), vec![other.clone()], "the scan skips what the space holds");
         let stored = space.sources_dir().join(&id);
         assert!(stored.join("backup.json.zst").is_file() && !stored.join("backup.json").exists(), "stored compressed only");
         assert_eq!(stats["new_moments"], 3);
@@ -7152,6 +7247,21 @@ fn handle(space_root: &std::path::Path, mut stream: TcpStream) -> Result<()> {
             _ => respond(&mut stream, "404 Not Found", "text/plain", b"")?,
         });
     }
+    if path == "/api/job" && method == "POST" {
+        // Side effect: POST with the custom header only, like /api/open.
+        if !ownurls_header {
+            return Ok(respond(&mut stream, "403 Forbidden", "text/plain", b"POST with X-Ownurls header required")?);
+        }
+        let body = match start_job(space_root, &get("kind")) {
+            Ok(v) => v.to_string(),
+            Err(e) => json!({"error": format!("{e:#}")}).to_string(),
+        };
+        return Ok(respond(&mut stream, "200 OK", "application/json", body.as_bytes())?);
+    }
+    if path == "/api/job" {
+        let body = JOB.lock().unwrap().clone().unwrap_or(Value::Null).to_string();
+        return Ok(respond(&mut stream, "200 OK", "application/json", body.as_bytes())?);
+    }
     if path == "/api/open" {
         // Side effect: only POST with the custom header, which a cross-site page cannot send without CORS.
         if method != "POST" || !ownurls_header {
@@ -7236,6 +7346,72 @@ fn open_in_chrome(profile: &str, url: &str) -> Result<Value> {
     Ok(json!({"opened": url, "profile": profile}))
 }
 
+/// Bumped after the page's import jobs, so the in-memory caches don't serve the index from before.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The page's import job (one at a time): {kind, label, running, started, finished, ok, summary}.
+static JOB: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+
+/// Start "chrome" (snapshot this user's Chrome into the space) or "session-buddy" (scan the known
+/// folders and import new backups) in the background; progress goes to the log and the tray.
+fn start_job(space_root: &std::path::Path, kind: &str) -> Result<Value> {
+    let label = match kind {
+        "chrome" => "Chrome snapshot",
+        "session-buddy" => "Session Buddy scan",
+        _ => anyhow::bail!("unknown job {kind:?}"),
+    };
+    {
+        let mut g = JOB.lock().unwrap();
+        if let Some(j) = g.as_ref().filter(|j| j["running"] == true) {
+            anyhow::bail!("{} is still running", j["label"].as_str().unwrap_or("a job"));
+        }
+        *g = Some(json!({"kind": kind, "label": label, "running": true, "started": chrono::Local::now().to_rfc3339()}));
+    }
+    let (root, kind) = (space_root.to_path_buf(), kind.to_string());
+    std::thread::spawn(move || {
+        eprintln!("ownurls: {label} started");
+        crate::activity::status(&format!("{label} running"));
+        let r = run_job(&root, &kind);
+        GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (ok, summary) = match r {
+            Ok(s) => (true, s),
+            Err(e) => (false, format!("{e:#}")),
+        };
+        eprintln!("ownurls: {label} {}: {summary}", if ok { "done" } else { "FAILED" });
+        crate::activity::status(&format!("{label} {}: {summary}", if ok { "done" } else { "failed" }));
+        if let Some(j) = JOB.lock().unwrap().as_mut() {
+            j["running"] = false.into();
+            j["ok"] = ok.into();
+            j["summary"] = summary.into();
+            j["finished"] = chrono::Local::now().to_rfc3339().into();
+        }
+    });
+    Ok(JOB.lock().unwrap().clone().unwrap_or_default())
+}
+
+fn run_job(root: &std::path::Path, kind: &str) -> Result<String> {
+    let sp = Space::open_synced(root)?;
+    let summary = if kind == "chrome" {
+        let ud = crate::default_chrome_user_data().context("cannot find Chrome's user-data folder")?;
+        crate::import_chrome(ud, &[], Some(&sp), std::path::Path::new("snapshots"))?;
+        String::new()
+    } else {
+        let (new, found, dirs) = crate::scan_session_buddy(&sp)?;
+        if !new.is_empty() {
+            crate::add_session_buddies(&sp, &new)?;
+        }
+        format!("{}; ", crate::scan_summary(new.len(), found, &dirs))
+    };
+    // Write the WAL into the index file, so its time changes for every cache keyed on it.
+    let _ = sp.connect().and_then(|c| Ok(c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?));
+    let st = sp.stats()?;
+    Ok(format!("{summary}space: {} sources, {} moments, {} items", st.sources, st.moments, st.items))
+}
+
 /// The full tree is costly to build (session, bookmarks, sync files); rebuild only when the index changes.
 /// Built once per index state and kept in memory and in `<space>/cache/tree.json`, so restarts
 /// don't rebuild it. Concurrent requests wait for the one build instead of starting their own.
@@ -7280,7 +7456,7 @@ fn cached_search(space: &Space, c: &rusqlite::Connection, q: &str, kind: &str, s
         return space::search(c, q, kind, source, sort, limit, offset);
     }
     static PAGES: Mutex<Option<(String, HashMap<String, Value>)>> = Mutex::new(None);
-    let key = format!("{:?}", std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok());
+    let key = format!("{:?}|{}", std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok(), generation());
     // Without a query the order is always newest first, whatever `sort` says. Facet counts don't
     // depend on the kind filter, so they are kept once per source filter.
     let get = |entry: &str, compute: &dyn Fn() -> Result<Value>| -> Result<Value> {
@@ -7311,7 +7487,7 @@ fn cached_search(space: &Space, c: &rusqlite::Connection, q: &str, kind: &str, s
 fn cached_report(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::Arc<Vec<Value>>> {
     use std::sync::{Arc, Mutex};
     static REPORT: Mutex<Option<(String, Arc<Vec<Value>>)>> = Mutex::new(None);
-    let key = format!("{:?}", std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok());
+    let key = format!("{:?}|{}", std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok(), generation());
     let mut guard = REPORT.lock().unwrap();
     if let Some((k, v)) = guard.as_ref() {
         if *k == key {
@@ -7326,7 +7502,7 @@ fn cached_report(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::A
 fn cached_view(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::Arc<View>> {
     use std::sync::{Arc, Mutex};
     static VIEW: Mutex<Option<(String, Arc<View>)>> = Mutex::new(None);
-    let key = format!("{:?}|{:?}", space.latest_chrome(), std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok());
+    let key = format!("{:?}|{:?}|{}", space.latest_chrome(), std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok(), generation());
     let mut guard = VIEW.lock().unwrap();
     if let Some((k, v)) = guard.as_ref() {
         if *k == key {
@@ -7554,6 +7730,8 @@ nav button.on{color:var(--fg);background:var(--chip)}input,select{font:inherit;p
 <button class=b id="prevM" title="previous match">‹</button><span id="mpos" class=m></span><button class=b id="nextM" title="next match (Enter)">›</button></span>
 <select id="src"><option value="">all sources</option><option value="chrome">chrome</option><option value="session-buddy">session-buddy</option></select>
 <select id="sort"><option value="rel">relevance</option><option value="time">newest</option></select>
+<button class=b id="jChrome" title="Import this user's Chrome now (all profiles) into the space">Snapshot Chrome</button>
+<button class=b id="jSb" title="Look for new Session Buddy backups in Downloads and the folders you imported from, and import them">Scan Session Buddy</button>
 <a href="/log" target="_blank" class="m" title="what ownurls printed: index progress, errors">log</a></header>
 <div class="chips" id="chips"></div>
 <main><section id="list"></section><section id="detail"><div class="empty">Select a result or a moment.</div></section></main>
@@ -7661,6 +7839,18 @@ async function target(url,prof){const ext=document.documentElement.dataset.ownur
   if(r.found)return toast('Focused the open tab in Chrome')}
  const r=await fetch('/api/open?'+new URLSearchParams({profile:prof,url}),{method:'POST',headers:{'X-Ownurls':'1'}}).then(r=>r.json()).catch(e=>({error:String(e)}));
  toast(r.error?('Could not open: '+r.error):(ext?'Not open in this profile; opened':'Opened')+` in Chrome profile ${prof||'(default)'}`+(ext?'':' · install the ownurls focus extension to focus open tabs'))}
+// Import jobs: one at a time on the server; progress in the log; the views reload when done.
+let JOB_SEEN;
+async function job(kind){const r=await fetch('/api/job?kind='+kind,{method:'POST',headers:{'X-Ownurls':'1'}}).then(r=>r.json()).catch(e=>({error:String(e)}));
+ if(r.error)return toast(r.error);toast(r.label+' started · progress in the log');watchJob()}
+async function watchJob(){const j=await api('/api/job').catch(()=>null);const busy=!!(j&&j.running);
+ for(const b of ['#jChrome','#jSb']){$(b).disabled=busy;$(b).style.opacity=busy?.5:1}
+ if(busy){$(j.kind==='chrome'?'#jChrome':'#jSb').textContent=j.label+'…';return setTimeout(watchJob,2000)}
+ $('#jChrome').textContent='Snapshot Chrome';$('#jSb').textContent='Scan Session Buddy';
+ const fin=j&&j.finished||null;
+ if(JOB_SEEN!==undefined&&fin&&fin!==JOB_SEEN){toast(j.label+(j.ok?' done: ':' FAILED: ')+j.summary);if(j.ok){T=null;HQ=null;render()}}
+ JOB_SEEN=fin}
+$('#jChrome').onclick=()=>job('chrome');$('#jSb').onclick=()=>job('session-buddy');watchJob();
 function step(d){if(!HIT||!HIT.order.length)return;$('#mode').value='find';FI=(FI+d+HIT.order.length)%HIT.order.length;spaceView()}
 $('#prevM').onclick=()=>step(-1);$('#nextM').onclick=()=>step(1);
 $('#mode').onchange=()=>{FI=0;spaceView()};
