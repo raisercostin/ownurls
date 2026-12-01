@@ -6709,8 +6709,8 @@ mod tests {
         let tab = |title: &str, active: bool| MTab { url: "https://shop.example/x".into(), title: title.into(), active, ..Default::default() };
         assert_eq!(unnamed_window_label(&[tab("a", false), tab("shop.example", true), tab("b", false)]).unwrap(), "shop.example and 2 other tabs");
         assert_eq!(unnamed_window_label(&[tab("", true)]).unwrap(), "shop.example");
-        let long = "An example of a long article title for the label test";
-        assert_eq!(unnamed_window_label(&[tab(long, true), tab("x", false)]).unwrap(), "An example of a long article title for the label test... and 1 other tab");
+        let long = "An example of a long article title that would be cut off by the label";
+        assert_eq!(unnamed_window_label(&[tab(long, true), tab("x", false)]).unwrap(), "An example of a long article title that would be cut of... and 1 other tab");
         assert!(unnamed_window_label(&[]).is_none());
     }
 

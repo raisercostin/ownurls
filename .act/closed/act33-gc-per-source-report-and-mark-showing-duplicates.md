@@ -5,7 +5,7 @@
 > after a gc should clearly show that a source was having reduced data because of duplicates. also a gc
 > --mark should just mark them as duplicates and seen in app that are marked for deduplication. the base
 > show how many duplicates in other places, and the other show that they are mirror and how many. in the
-> end like in ~\work\2025-02-06--etables\ownotes\ and workflowy we can choose to delete from
+> end like in ~/work/2025-02-06--etables/ownotes/ and workflowy we can choose to delete from
 > either part and let only one reference. but we will see
 
 ## Direction

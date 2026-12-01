@@ -4,9 +4,9 @@
 
 > one more thing to add an act on a simple way to host this in a caprover/captain setup. ideally a
 > `ownurl host caprover` should show what to paste in caprover. see how
-> ~\work\2025-02-06--etables\sites-host\ ownpages is working
+> ~/work/2025-02-06--etables/sites-host/ ownpages is working
 
-## Reference: ownpages (d:/home/me/work/2025-02-06--etables/sites-host)
+## Reference: ownpages (~/work/2025-02-06--etables/sites-host)
 
 - A single file, `ownpages-caprover-compose.yml`, pasted into CapRover **Apps → Docker Compose**.
 - It runs a stock image (`nginx:alpine`) and installs and configures itself at container start

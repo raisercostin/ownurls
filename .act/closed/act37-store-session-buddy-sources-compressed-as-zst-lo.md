@@ -20,7 +20,7 @@ Option B: per-file zstd (level 19, multithreaded, long-distance matching, window
 
 - 36 Session Buddy sources: 3,914 MB -> 37 MB (~105×) in 246 s (e.g. 122.5 MB -> 0.9 MB in 6.1 s).
 - Every file round-tripped to its original sha256 before the plain copy was deleted.
-- `space verify` on all 36 originals (8 in Downloads, 28 in Downloads): all SAFE TO DELETE, read
+- `space verify` on all 36 originals (8 in one downloads folder, 28 in another): all SAFE TO DELETE, read
   from the .zst copies.
 - E: free space went from 21.8 GB to 25.6 GB.
 

@@ -7,7 +7,7 @@ Back up and resync a space safely: XDG-style data/cache split inside the space
 > index.sqlite is the only changing file and is derived] But it looks the index is not actually needed
 > to be backed up. maybe this is the best solution. but then this means that the index should live in
 > another space according to xdg conventions right? but for start follow xdg conventions right here
-> inside ~\ownurls-space\ ?
+> inside ~/ownurls-space/ ?
 
 ## Facts
 

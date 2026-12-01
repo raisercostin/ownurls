@@ -160,7 +160,7 @@
 ### act22
 - 2026-11-28T22:35:53+02 #actor/actor01 created title="Searchable space tree with open vs closed saved groups and correct colors"
 - 2026-11-28T22:35:53+02 #actor/actor01 moved parent="act01"
-- 2026-11-28T22:35:54+02 #actor/actor01 closed reason="Sync color enum fixed (grey=1): work/todo grey, studies/topic red; saved groups marked open (saved_guid of open session group, with window) vs closed: 4 open/99 closed; /api/fulltree 108518 nodes cached; UI tree filters with ancestors, match list with paths, reveal in tree"
+- 2026-11-28T22:35:54+02 #actor/actor01 closed reason="Sync color enum fixed (grey=1): grey and red groups show their colours; saved groups marked open (saved_guid of open session group, with window) vs closed: 4 open/99 closed; /api/fulltree 108518 nodes cached; UI tree filters with ancestors, match list with paths, reveal in tree"
 
 ### act23
 - 2026-11-28T22:56:14+02 #actor/actor01 created title="Detect window names and recover full tab history from History visit graph"
@@ -256,7 +256,7 @@
 ### act42
 - 2026-11-29T11:58:40+02 #actor/actor01 created title="Back up and resync a space safely: XDG-style data/cache split inside the space"
 - 2026-11-29T11:58:40+02 #actor/actor01 moved parent="act01"
-- 2026-11-29T12:07:52+02 #actor/actor01 closed reason="data/ + cache/ split inside the space; old layout migrated automatically on open by renames only (E:/home/me/ownurls-space migrated: data 569 MB, cache 1.2 GB); readme has the rsync/robocopy recipe; 28 tests pass."
+- 2026-11-29T12:07:52+02 #actor/actor01 closed reason="data/ + cache/ split inside the space; old layout migrated automatically on open by renames only (~/ownurls-space migrated: data 569 MB, cache 1.2 GB); readme has the rsync/robocopy recipe; 28 tests pass."
 
 ### act43
 - 2026-11-29T12:10:20+02 #actor/actor01 created title="Check the user's own Tab Tracker (vaultmark) and Session Voyeur extensions as sources or helpers"
