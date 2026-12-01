@@ -1,6 +1,8 @@
 //DESCRIPTION Lossless import of Chrome profiles, windows, tab groups, tabs with navigation history, bookmarks and history
 //DEPS anyhow:1 base64:0.23 hex:0.4 sha2:0.11 serde_json:1 chrono:0.4 rusty-leveldb:4
 //DEPS rusqlite:0.43:bundled serde:1:derive clap:4:derive zstd:0.13:zstdmt
+//ICON <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="16" fill="#2f6f5e"/>
+//ICON <circle cx="16" cy="16" r="8.75" fill="none" stroke="#fff" stroke-width="3.5"/><circle cx="16" cy="16" r="3.5" fill="#fff"/></svg>
 
 //! ownurls: lossless import of Chrome profiles, windows, tab groups, tabs (with back/forward
 //! history), recently closed entries, saved tab groups, bookmarks and history.
@@ -801,13 +803,24 @@ fn main() {
     // Double-clicked in Explorer: Windows opened a console just for us. Release it; the tray is the UI.
     #[cfg(windows)]
     let no_console = cli.command.is_none() && tray::release_own_console();
-    if let Err(e) = run(cli) {
-        #[cfg(windows)]
-        if no_console {
-            tray::message_box(&format!("{e:#}"));
+    // A panic or an error here ends the process: take the tray icon away first, or it stays
+    // as a ghost until the mouse passes over it.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(cli)));
+    match r {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            activity::stop();
+            #[cfg(windows)]
+            if no_console {
+                tray::message_box(&format!("{e:#}"));
+            }
+            eprintln!("ownurls: {e:#}");
+            std::process::exit(1);
         }
-        eprintln!("ownurls: {e:#}");
-        std::process::exit(1);
+        Err(panic) => {
+            activity::stop();
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 
@@ -7761,6 +7774,8 @@ mod tray {
         fn GetCursorPos(p: *mut Point) -> i32;
         fn RegisterWindowMessageW(s: *const u16) -> u32;
         fn CreateIcon(inst: Handle, w: i32, h: i32, planes: u8, bits: u8, and: *const u8, xor: *const u8) -> Handle;
+        fn LoadImageW(inst: Handle, name: *const u16, kind: u32, w: i32, h: i32, flags: u32) -> Handle;
+        fn GetSystemMetrics(index: i32) -> i32;
         fn MessageBoxW(h: Handle, text: *const u16, caption: *const u16, kind: u32) -> i32;
     }
     #[link(name = "shell32")]
@@ -7790,6 +7805,8 @@ mod tray {
     const WM_RBUTTONUP: u32 = 0x205;
     const NIN_BALLOONUSERCLICK: u32 = 0x405;
     const WM_TRAY: u32 = 0x8001; // WM_APP + 1
+    const WM_QUERYENDSESSION: u32 = 0x11;
+    const WM_ENDSESSION: u32 = 0x16;
     const MF_STRING: u32 = 0;
     const MF_GRAYED: u32 = 1;
     const MF_SEPARATOR: u32 = 0x800;
@@ -7983,6 +8000,14 @@ mod tray {
     unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, w: usize, l: isize) -> isize {
         let Some(st) = STATE.get() else { return unsafe { DefWindowProcW(hwnd, msg, w, l) } };
         match msg {
+            // Logoff or shutdown: Windows ends the process without the console handler (released
+            // after a double-click start), so take the icon away here or it stays as a ghost.
+            WM_QUERYENDSESSION => return 1,
+            WM_ENDSESSION => {
+                if w != 0 {
+                    remove_icon();
+                }
+            }
             WM_TRAY => match l as u32 & 0xffff {
                 WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => {
                     if let Some(u) = &st.url {
@@ -8034,8 +8059,13 @@ mod tray {
             let class = wide("ownurls_tray");
             let wc = WndClassW { style: 0, wnd_proc: Some(wnd_proc), cls_extra: 0, wnd_extra: 0, instance: inst, icon: null_mut(), cursor: null_mut(), background: null_mut(), menu_name: null(), class_name: class.as_ptr() };
             RegisterClassW(&wc);
-            let (and, xor) = icon_pixels();
-            let icon = CreateIcon(inst, 32, 32, 1, 32, and.as_ptr(), xor.as_ptr());
+            // The exe's own icon (resource 1, embedded by rbang from //ICON), so the tray matches
+            // Explorer; drawn in code when the build has none (plain rustc or cargo).
+            let mut icon = LoadImageW(inst, 1 as *const u16, 1 /* IMAGE_ICON */, GetSystemMetrics(49 /* SM_CXSMICON */), GetSystemMetrics(50), 0);
+            if icon.is_null() {
+                let (and, xor) = icon_pixels();
+                icon = CreateIcon(inst, 32, 32, 1, 32, and.as_ptr(), xor.as_ptr());
+            }
             let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
             let _ = STATE.set(State { url, space, icon: icon as usize, taskbar_created });
             let hwnd = CreateWindowExW(0, class.as_ptr(), wide("ownurls").as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), inst, null_mut());
