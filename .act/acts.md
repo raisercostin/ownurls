@@ -5,6 +5,7 @@
   - [ ] `act47` Log in the web page and a log file, for ownurls started from a shortcut or at login #status/open
   - [x] `act45` Run ownurls without arguments: serve the default space, with a Windows tray icon as acknowledgement #status/closed
   - [ ] `act44` Prepare ownurls for a public release: no personal servers, paths or private context #status/open
+    - [ ] `act49` Rewrite the history with git filter-repo before publishing #status/open
   - [ ] `act43` Check the user's own Tab Tracker (vaultmark) and Session Voyeur extensions as sources or helpers #status/open
   - [x] `act42` Back up and resync a space safely: XDG-style data/cache split inside the space #status/closed
   - [ ] `act41` Raw model as url rows; tree and views are pivots with lifecycle (opened, closed, deleted) #status/open
@@ -285,6 +286,10 @@
 - 2026-11-30T21:12:01+02 #actor/actor01 moved parent="act01"
 - 2026-11-30T21:16:45+02 #actor/actor01 closed reason="Done: import chrome | <file|dir> recognised by content (tests: import_recognises_what_it_is_given_by_content), optional space on all space commands (space stats / verify FILE ran on the default space: 43 sources, 5163 moments, 117754 items; SAFE TO DELETE), advanced profiles|decode|chrome-extension|snapshot, old spellings parse (old_and_new_spellings_parse); 40 tests pass."
 
+### act49
+- 2026-12-01T12:13:16+02 #actor/actor01 created title="Rewrite the history with git filter-repo before publishing"
+- 2026-12-01T12:13:16+02 #actor/actor01 moved parent="act44"
+
 ## Graph
 
 | Relation | From | To |
@@ -336,6 +341,7 @@
 | `contains` | `act17` | `act20` |
 | `contains` | `act17` | `act21` |
 | `contains` | `act38` | `act46` |
+| `contains` | `act44` | `act49` |
 
 ```mermaid
 flowchart LR
@@ -387,6 +393,7 @@ flowchart LR
   act46["act46 Keep raw Chrome files as a readable raw/**.zst tree per import instead of blobs"]
   act47["act47 Log in the web page and a log file, for ownurls started from a shortcut or at login"]
   act48["act48 CLI: default space everywhere, import chrome or <file|dir> by content, advanced for tools"]
+  act49["act49 Rewrite the history with git filter-repo before publishing"]
   act01 -->|contains| act02
   act01 -->|contains| act03
   act01 -->|contains| act04
@@ -434,4 +441,5 @@ flowchart LR
   act17 -->|contains| act20
   act17 -->|contains| act21
   act38 -->|contains| act46
+  act44 -->|contains| act49
 ```
