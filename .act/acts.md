@@ -1,6 +1,7 @@
 # Acts
 
 - [ ] `act01` Lossless Chrome browser-state import in Rust #status/open
+  - [x] `act51` Read Session Buddy nxs.json.v1 backups (2017-2018) and files with byte order marks #status/closed
   - [x] `act50` Page buttons: snapshot Chrome now and scan for new Session Buddy backups #status/closed
   - [x] `act48` CLI: default space everywhere, import chrome or <file|dir> by content, advanced for tools #status/closed
   - [ ] `act47` Log in the web page and a log file, for ownurls started from a shortcut or at login #status/open
@@ -296,6 +297,11 @@
 - 2026-12-01T12:41:42+02 #actor/actor01 moved parent="act01"
 - 2026-12-01T12:52:05+02 #actor/actor01 closed reason="Done: Snapshot Chrome ran from the page at 2026-12-01 12:45 (log): 7 profiles, 0 errors, 43->44 sources, 5163->5167 moments, 117754->120359 items, 1m48s; Session Buddy scan verified on an isolated space (1 new imported, then 0 new); scan now uses Windows' Downloads folder (FOLDERID_Downloads); Backup button added (remembered destination, no mirror); import skips held backups by hash; 41 tests pass."
 
+### act51
+- 2026-12-01T19:49:13+02 #actor/actor01 created title="Read Session Buddy nxs.json.v1 backups (2017-2018) and files with byte order marks"
+- 2026-12-01T19:49:13+02 #actor/actor01 moved parent="act01"
+- 2026-12-01T19:49:13+02 #actor/actor01 closed reason="Done: v1 sessions map to collections and snapshots; 6 real v1 files verify with matching counts; 42 tests pass."
+
 ## Graph
 
 | Relation | From | To |
@@ -343,6 +349,7 @@
 | `contains` | `act01` | `act47` |
 | `contains` | `act01` | `act48` |
 | `contains` | `act01` | `act50` |
+| `contains` | `act01` | `act51` |
 | `contains` | `act17` | `act18` |
 | `contains` | `act17` | `act19` |
 | `contains` | `act17` | `act20` |
@@ -402,6 +409,7 @@ flowchart LR
   act48["act48 CLI: default space everywhere, import chrome or <file|dir> by content, advanced for tools"]
   act49["act49 Rewrite the history with git filter-repo before publishing"]
   act50["act50 Page buttons: snapshot Chrome now and scan for new Session Buddy backups"]
+  act51["act51 Read Session Buddy nxs.json.v1 backups (2017-2018) and files with byte order marks"]
   act01 -->|contains| act02
   act01 -->|contains| act03
   act01 -->|contains| act04
@@ -445,6 +453,7 @@ flowchart LR
   act01 -->|contains| act47
   act01 -->|contains| act48
   act01 -->|contains| act50
+  act01 -->|contains| act51
   act17 -->|contains| act18
   act17 -->|contains| act19
   act17 -->|contains| act20

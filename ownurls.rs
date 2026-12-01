@@ -3996,7 +3996,7 @@ fn insert_moment(c: &Connection, ext_id: &str, source: &str, source_kind: &str, 
     Ok((n == 1).then(|| c.last_insert_rowid()))
 }
 
-// ---------- Session Buddy (nxs.json.v2) ----------
+// ---------- Session Buddy (nxs.json.v2, and v1 from Session Buddy 3) ----------
 
 #[derive(Deserialize)]
 struct SbFile {
@@ -4006,6 +4006,49 @@ struct SbFile {
     collections: Vec<SbCollection>,
     #[serde(default)]
     history: Vec<SbSnapshot>,
+    /// nxs.json.v1 (Session Buddy 3, until about 2019): one list of saved, previous and current
+    /// sessions; `read_sb` maps saved ones to collections and the others to history snapshots.
+    #[serde(default)]
+    sessions: Vec<SbV1Session>,
+}
+
+#[derive(Deserialize)]
+struct SbV1Session {
+    #[serde(rename = "type", default)]
+    ty: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    id: Value,
+    /// Stable across backups for the same saved session.
+    #[serde(default)]
+    gid: Option<String>,
+    #[serde(default)]
+    generated: Option<String>,
+    #[serde(default)]
+    created: Option<String>,
+    #[serde(default)]
+    windows: Vec<SbWindow>,
+}
+
+fn iso_ms(s: Option<&str>) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(s?).ok().map(|t| t.timestamp_millis())
+}
+
+/// v1 sessions in the v2 model: saved -> collections, previous/current -> history snapshots
+/// ("v1-previous", "v1-current"); ids are the stable gid when there is one.
+fn sb_v1_into_v2(sb: &mut SbFile) {
+    for s in std::mem::take(&mut sb.sessions) {
+        let id = s.gid.clone().filter(|g| !g.is_empty()).unwrap_or_else(|| id_str(&s.id));
+        let ty = s.ty.as_deref().unwrap_or("session");
+        if ty == "saved" {
+            let created = iso_ms(s.created.as_deref()).or(iso_ms(s.generated.as_deref()));
+            sb.collections.push(SbCollection { id, created, title: s.name.clone(), folders: s.windows });
+        } else {
+            let created = iso_ms(s.generated.as_deref()).or(iso_ms(s.created.as_deref()));
+            sb.history.push(SbSnapshot { id: Value::String(id), created, ty: Some(format!("v1-{ty}")), windows: s.windows });
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -4095,10 +4138,18 @@ fn sb_windows(ws: &[SbWindow]) -> Vec<MWindow> {
 }
 
 fn read_sb(path: &Path) -> Result<SbFile> {
-    let sb: SbFile = serde_json::from_reader(open_archived(path)?).with_context(|| format!("parse {}", path.display()))?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut open_archived(path)?, &mut bytes).with_context(|| format!("read {}", path.display()))?;
+    // Some v1 backups start with one or two UTF-8 byte order marks.
+    let mut body: &[u8] = &bytes;
+    while let Some(rest) = body.strip_prefix(b"\xEF\xBB\xBF") {
+        body = rest;
+    }
+    let mut sb: SbFile = serde_json::from_slice(body).with_context(|| format!("parse {}", path.display()))?;
     if sb.format.as_deref().is_some_and(|f| !f.starts_with("nxs.json")) {
         bail!("{}: unsupported format {:?}", path.display(), sb.format);
     }
+    sb_v1_into_v2(&mut sb);
     Ok(sb)
 }
 
@@ -6537,6 +6588,30 @@ mod tests {
     const SB: &str = r#"{"format":"nxs.json.v2","collections":[{"id":"c1","created":1757147913421,"title":"all","folders":[{"id":"w1","state":"maximized","links":[{"url":"https://a.example/","title":"A","groupId":7,"id":"x"}]}]}],
       "history":[{"id":1,"created":1757146938734,"type":"snapshot-scheduled","windows":[{"id":5,"tabs":[{"url":"https://a.example/","title":"A","active":true,"id":1},{"url":"https://b.example/x","title":"Bee","groupId":-1,"id":2}]}]},
                  {"id":2,"created":1757146999000,"type":"browser-closed","windows":[{"id":5,"tabs":[{"url":"https://b.example/x","title":"Bee","id":2}]}]}]}"#;
+
+    #[test]
+    fn session_buddy_v1_backups_with_byte_order_marks_are_indexed() {
+        let dir = crate::testdir::tempdir().unwrap();
+        let space = Space::create(&dir.path().join("sp"), Some("t")).unwrap();
+        let file = dir.path().join("session_buddy_backup_2018_05_08_16_36_40.json");
+        let v1 = r#"{"format":"nxs.json.v1","created":"2018-05-08T13:36:40.750Z","sessions":[
+          {"type":"current","generated":"2018-05-08T13:36:40.700Z","id":1,"gid":"cur","windows":[{"id":5,"state":"normal","tabs":[{"url":"https://a.example/","title":"A","active":true}]}]},
+          {"type":"saved","name":"keep","created":"2018-05-01T10:00:00.000Z","generated":"2018-05-01T09:59:00.000Z","id":2,"gid":"g2","windows":[{"id":6,"tabs":[{"url":"https://b.example/","title":"Bee","pinned":true}]}]},
+          {"type":"previous","generated":"2018-05-07T20:00:00.000Z","id":3,"gid":"g3","windows":[{"id":7,"tabs":[{"url":"https://c.example/","title":"C"}]}]}]}"#;
+        let mut bytes = b"\xEF\xBB\xBF\xEF\xBB\xBF".to_vec();
+        bytes.extend_from_slice(v1.as_bytes());
+        fs::write(&file, &bytes).unwrap();
+        assert!(crate::detect::is_session_buddy(&file));
+        let (_, added, stats) = space.add_session_buddy(&file).unwrap();
+        assert!(added);
+        assert_eq!(stats["new_moments"], 3, "{stats}");
+        let c = space.connect().unwrap();
+        for q in ["bee", "c.example", "a.example"] {
+            assert!(!search(&c, q, "", "", "rel", 10, 0).unwrap()["results"].as_array().unwrap().is_empty(), "{q}");
+        }
+        let v = space.verify_session_buddy(&file).unwrap();
+        assert_eq!((v["collections"].as_i64(), v["snapshots"].as_i64(), v["safe_to_delete"].as_bool()), (Some(1), Some(2), Some(true)), "{v}");
+    }
 
     #[test]
     fn session_buddy_import_dedups_searches_and_verifies() {
