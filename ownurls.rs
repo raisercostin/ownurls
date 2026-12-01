@@ -800,9 +800,11 @@ mod msys_tests {
 fn main() {
     let matches = Cli::command().version(full_version()).get_matches_from(std::env::args().map(msys_path));
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    // Double-clicked in Explorer: Windows opened a console just for us. Release it; the tray is the UI.
+    // No console to read errors in: started as ownurlsw.exe (scoopix's GUI-subsystem twin, used by the
+    // Start menu and autostart), or double-clicked in Explorer, where Windows opened a console just
+    // for us; that one is released, the tray is the UI. Errors then go to a message box.
     #[cfg(windows)]
-    let no_console = cli.command.is_none() && tray::release_own_console();
+    let no_console = !tray::has_console() || (cli.command.is_none() && tray::release_own_console());
     // A panic or an error here ends the process: take the tray icon away first, or it stays
     // as a ghost until the mouse passes over it.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(cli)));
@@ -7788,6 +7790,7 @@ mod tray {
         fn GetModuleHandleW(name: *const u16) -> Handle;
         fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
         fn FreeConsole() -> i32;
+        fn GetConsoleWindow() -> Handle;
         fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
     }
 
@@ -7868,6 +7871,10 @@ mod tray {
 
     /// Started by double-click, Windows gave us a console of our own: release it (the tray is the UI).
     /// A console shared with a shell (count > 1) stays.
+    pub fn has_console() -> bool {
+        unsafe { !GetConsoleWindow().is_null() }
+    }
+
     pub fn release_own_console() -> bool {
         let mut ids = [0u32; 2];
         unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 2) == 1 && FreeConsole() != 0 }
