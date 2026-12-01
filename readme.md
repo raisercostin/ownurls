@@ -6,6 +6,8 @@ OwnUrls copies Chrome's own files byte for byte and decodes them into JSON. It c
 
 > **Status: early release.** Tested on Chrome (Windows 10 x64, SNSS version 3) with 7 profiles, 874 open tabs, 103 saved groups and 22k bookmarks: 0 decode errors and 0 unknown session commands.
 
+![The ownurls web page: the space tree on the left (profiles, devices, windows, saved tab groups, bookmarks, history, journeys) and the urls of the whole space on the right, each with its place in the tree and its history](ownurls-screenshot.png)
+
 ## Features
 
 - **All profiles:** from `Local State`, plus any profile directory on disk that isn't listed there.
