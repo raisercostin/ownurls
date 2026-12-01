@@ -541,7 +541,14 @@ fn import(cli: &Cli, what: &[String], profiles: &[String], space: Option<&Path>)
         import_chrome(user_data, &profiles, Some(&sp), Path::new("snapshots"))?;
     }
     if !session_buddy.is_empty() {
-        add_session_buddies(&sp, &session_buddy)?;
+        // Held backups are recognised by hash in place, without copying them into the space first.
+        let new = sp.new_session_buddies(&session_buddy)?;
+        if new.len() < session_buddy.len() {
+            println!("skipped {} Session Buddy backups the space already holds", session_buddy.len() - new.len());
+        }
+        if !new.is_empty() {
+            add_session_buddies(&sp, &new)?;
+        }
     }
     println!("{:?}", sp.stats()?);
     Ok(())
@@ -620,10 +627,13 @@ fn write_extension(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Folders scanned for Session Buddy backups: the user's Downloads, plus the folders remembered in
+/// Folders scanned for Session Buddy backups: the user's Downloads (where Windows says it is; it can
+/// be moved to another drive), plus the folders remembered in
 /// the user config (`session_buddy_dirs`; `import <file|dir>` adds the folder of each backup).
 fn session_buddy_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    dirs.extend(tray::downloads_dir());
     if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
         dirs.push(PathBuf::from(home).join("Downloads"));
     }
@@ -7362,6 +7372,7 @@ fn start_job(space_root: &std::path::Path, kind: &str) -> Result<Value> {
     let label = match kind {
         "chrome" => "Chrome snapshot",
         "session-buddy" => "Session Buddy scan",
+        "backup" => "Backup",
         _ => anyhow::bail!("unknown job {kind:?}"),
     };
     {
@@ -7394,6 +7405,17 @@ fn start_job(space_root: &std::path::Path, kind: &str) -> Result<Value> {
 }
 
 fn run_job(root: &std::path::Path, kind: &str) -> Result<String> {
+    if kind == "backup" {
+        // The remembered destination, never --mirror: the page doesn't delete on the backup side.
+        if crate::backup::target(root).is_none() {
+            anyhow::bail!("no backup destination yet: run `ownurls space backup --to <user@host:dir | dir>` once (it is remembered)");
+        }
+        let o = crate::backup::Options { to: None, rsh: None, rsync_path: None, mirror: false, yes: false, dry_run: false };
+        let r = crate::backup::run(root, &o)?;
+        #[cfg(windows)]
+        crate::tray::set_backup(&crate::backup::age(root).0);
+        return Ok(r);
+    }
     let sp = Space::open_synced(root)?;
     let summary = if kind == "chrome" {
         let ud = crate::default_chrome_user_data().context("cannot find Chrome's user-data folder")?;
@@ -7732,6 +7754,7 @@ nav button.on{color:var(--fg);background:var(--chip)}input,select{font:inherit;p
 <select id="sort"><option value="rel">relevance</option><option value="time">newest</option></select>
 <button class=b id="jChrome" title="Import this user's Chrome now (all profiles) into the space">Snapshot Chrome</button>
 <button class=b id="jSb" title="Look for new Session Buddy backups in Downloads and the folders you imported from, and import them">Scan Session Buddy</button>
+<button class=b id="jBackup" title="Copy data/ to the remembered backup destination (ownurls space backup; never deletes on the backup side)">Backup</button>
 <a href="/log" target="_blank" class="m" title="what ownurls printed: index progress, errors">log</a></header>
 <div class="chips" id="chips"></div>
 <main><section id="list"></section><section id="detail"><div class="empty">Select a result or a moment.</div></section></main>
@@ -7840,17 +7863,17 @@ async function target(url,prof){const ext=document.documentElement.dataset.ownur
  const r=await fetch('/api/open?'+new URLSearchParams({profile:prof,url}),{method:'POST',headers:{'X-Ownurls':'1'}}).then(r=>r.json()).catch(e=>({error:String(e)}));
  toast(r.error?('Could not open: '+r.error):(ext?'Not open in this profile; opened':'Opened')+` in Chrome profile ${prof||'(default)'}`+(ext?'':' · install the ownurls focus extension to focus open tabs'))}
 // Import jobs: one at a time on the server; progress in the log; the views reload when done.
+const JOBS={chrome:['#jChrome','Snapshot Chrome'],'session-buddy':['#jSb','Scan Session Buddy'],backup:['#jBackup','Backup']};
 let JOB_SEEN;
 async function job(kind){const r=await fetch('/api/job?kind='+kind,{method:'POST',headers:{'X-Ownurls':'1'}}).then(r=>r.json()).catch(e=>({error:String(e)}));
  if(r.error)return toast(r.error);toast(r.label+' started · progress in the log');watchJob()}
 async function watchJob(){const j=await api('/api/job').catch(()=>null);const busy=!!(j&&j.running);
- for(const b of ['#jChrome','#jSb']){$(b).disabled=busy;$(b).style.opacity=busy?.5:1}
- if(busy){$(j.kind==='chrome'?'#jChrome':'#jSb').textContent=j.label+'…';return setTimeout(watchJob,2000)}
- $('#jChrome').textContent='Snapshot Chrome';$('#jSb').textContent='Scan Session Buddy';
+ for(const [b,label] of Object.values(JOBS)){$(b).disabled=busy;$(b).style.opacity=busy?.5:1;$(b).textContent=label}
+ if(busy){$(JOBS[j.kind][0]).textContent=j.label+'…';return setTimeout(watchJob,2000)}
  const fin=j&&j.finished||null;
- if(JOB_SEEN!==undefined&&fin&&fin!==JOB_SEEN){toast(j.label+(j.ok?' done: ':' FAILED: ')+j.summary);if(j.ok){T=null;HQ=null;render()}}
+ if(JOB_SEEN!==undefined&&fin&&fin!==JOB_SEEN){toast(j.label+(j.ok?' done: ':' FAILED: ')+j.summary);if(j.ok&&j.kind!=='backup'){T=null;HQ=null;render()}}
  JOB_SEEN=fin}
-$('#jChrome').onclick=()=>job('chrome');$('#jSb').onclick=()=>job('session-buddy');watchJob();
+for(const [k,[b]] of Object.entries(JOBS))$(b).onclick=()=>job(k);watchJob();
 function step(d){if(!HIT||!HIT.order.length)return;$('#mode').value='find';FI=(FI+d+HIT.order.length)%HIT.order.length;spaceView()}
 $('#prevM').onclick=()=>step(-1);$('#nextM').onclick=()=>step(1);
 $('#mode').onchange=()=>{FI=0;spaceView()};
@@ -7974,6 +7997,29 @@ mod tray {
     unsafe extern "system" {
         fn Shell_NotifyIconW(msg: u32, data: *const NotifyIconDataW) -> i32;
         fn ShellExecuteW(h: Handle, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> Handle;
+        fn SHGetKnownFolderPath(id: *const [u32; 4], flags: u32, token: Handle, path: *mut *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(p: *mut c_void);
+    }
+
+    /// The user's Downloads folder as Windows knows it (FOLDERID_Downloads), also when it was moved.
+    pub fn downloads_dir() -> Option<std::path::PathBuf> {
+        // {374DE290-123F-4565-9164-39C4925E467B} as the GUID struct's bytes, little-endian fields.
+        let id: [u32; 4] = [0x374DE290, 0x4565_123F, u32::from_le_bytes([0x91, 0x64, 0x39, 0xC4]), u32::from_le_bytes([0x92, 0x5E, 0x46, 0x7B])];
+        let mut p: *mut u16 = null_mut();
+        unsafe {
+            let ok = SHGetKnownFolderPath(&id, 0, null_mut(), &mut p) == 0 && !p.is_null();
+            let path = ok.then(|| {
+                let n = (0..).take_while(|&i| *p.add(i) != 0).count();
+                std::path::PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)))
+            });
+            if !p.is_null() {
+                CoTaskMemFree(p as *mut c_void);
+            }
+            path
+        }
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -8283,6 +8329,12 @@ mod tray {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn windows_knows_the_downloads_folder() {
+            let d = super::downloads_dir().expect("FOLDERID_Downloads");
+            assert!(d.is_absolute() && d.to_string_lossy().to_lowercase().contains("download"), "{d:?}");
+        }
+
         #[test]
         fn notify_icon_data_has_the_sdk_size() {
             let expected = if cfg!(target_pointer_width = "64") { 976 } else { 956 };

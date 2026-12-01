@@ -1,7 +1,7 @@
 # Acts
 
 - [ ] `act01` Lossless Chrome browser-state import in Rust #status/open
-  - [ ] `act50` Page buttons: snapshot Chrome now and scan for new Session Buddy backups #status/open
+  - [x] `act50` Page buttons: snapshot Chrome now and scan for new Session Buddy backups #status/closed
   - [x] `act48` CLI: default space everywhere, import chrome or <file|dir> by content, advanced for tools #status/closed
   - [ ] `act47` Log in the web page and a log file, for ownurls started from a shortcut or at login #status/open
   - [x] `act45` Run ownurls without arguments: serve the default space, with a Windows tray icon as acknowledgement #status/closed
@@ -294,6 +294,7 @@
 ### act50
 - 2026-12-01T12:41:42+02 #actor/actor01 created title="Page buttons: snapshot Chrome now and scan for new Session Buddy backups"
 - 2026-12-01T12:41:42+02 #actor/actor01 moved parent="act01"
+- 2026-12-01T12:52:05+02 #actor/actor01 closed reason="Done: Snapshot Chrome ran from the page at 2026-12-01 12:45 (log): 7 profiles, 0 errors, 43->44 sources, 5163->5167 moments, 117754->120359 items, 1m48s; Session Buddy scan verified on an isolated space (1 new imported, then 0 new); scan now uses Windows' Downloads folder (FOLDERID_Downloads); Backup button added (remembered destination, no mirror); import skips held backups by hash; 41 tests pass."
 
 ## Graph
 
