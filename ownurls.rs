@@ -7782,7 +7782,7 @@ fn handle(space_root: &std::path::Path, mut stream: TcpStream) -> Result<()> {
             let body = cached_tree(&space, &c)?;
             return Ok(respond(&mut stream, "200 OK", "application/json", body.as_bytes())?);
         }
-        "/api/sources" => space::sources(&c).map(|s| json!({"name": space.name(), "sources": s, "stats": space.stats().ok(), "dups": cached_report(&space, &c).ok().map(|r| (*r).clone())})),
+        "/api/sources" => space::sources(&c).map(|s| json!({"name": space.name(), "version": crate::full_version(), "sources": s, "stats": space.stats().ok(), "dups": cached_report(&space, &c).ok().map(|r| (*r).clone())})),
         "/api/source" => cached_report(&space, &c).and_then(|r| space::source_detail(&c, &get("id"), num("limit", 300).min(2000), &r)),
         _ => {
             return Ok(respond(&mut stream, "404 Not Found", "text/plain", b"not found")?);
@@ -8194,8 +8194,9 @@ const PAGE: &str = r##"<!doctype html>
 header{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;z-index:2}
 h1{font-size:16px;margin:0 8px 0 0}nav button{background:none;border:0;color:var(--muted);font:inherit;padding:6px 10px;border-radius:6px;cursor:pointer}
 nav button.on{color:var(--fg);background:var(--chip)}input,select{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
-#q{flex:1;min-width:200px}main{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:0}
-#list{border-right:1px solid var(--line);overflow:auto;min-height:0}#detail{overflow:auto;min-height:0;padding:0 18px 14px}
+#q{flex:1;min-width:200px}main{flex:1;min-height:0;display:grid;grid-template-columns:var(--left,40%) 7px minmax(0,1fr);gap:0}
+#list{overflow:auto;min-height:0}
+#split{cursor:col-resize;background:linear-gradient(var(--line),var(--line)) center/1px 100% no-repeat}#split:hover,#split.drag{background:linear-gradient(var(--accent),var(--accent)) center/3px 100% no-repeat}#detail{overflow:auto;min-height:0;padding:0 18px 14px}
 .phead{position:sticky;top:0;background:var(--bg);padding:12px 0 8px;border-bottom:1px solid var(--line);z-index:1}.pctl{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
 .url{padding:6px 0;border-bottom:1px solid var(--line)}.url.cur{background:var(--hover);outline:2px solid var(--accent)}.url a{color:var(--fg);text-decoration:none}.url a:hover{text-decoration:underline}
 .fav{width:16px;height:16px;vertical-align:-3px;margin-right:4px}.tgt{border:0;background:none;cursor:pointer;padding:0 4px 0 0;font-size:13px}#toast{position:fixed;right:16px;bottom:16px;background:var(--fg);color:var(--bg);padding:8px 12px;border-radius:6px;opacity:0;transition:opacity .3s;z-index:9;max-width:60ch}
@@ -8207,12 +8208,12 @@ nav button.on{color:var(--fg);background:var(--chip)}input,select{font:inherit;p
 .win{border:1px solid var(--line);border-radius:8px;margin:10px 0;padding:8px 10px}.grp{border-left:3px solid var(--accent);padding-left:8px;margin:6px 0}
 .tab{padding:3px 0}.tab a{color:var(--fg);text-decoration:none}.tab a:hover{text-decoration:underline}.hist{margin:2px 0 4px 16px;font-size:12px;color:var(--muted)}.hist .cur{color:var(--fg);font-weight:500}
 .tn.scope{outline:1px dashed var(--accent)}#treeCtl{display:flex;gap:4px;align-items:center}
-.tn{padding:3px 12px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tn:hover,.tn.sel{background:var(--hover)}.tg{display:inline-block;width:16px;color:var(--muted)}mark{background:#f5d76e;color:inherit;border-radius:2px}.tab.cur{font-weight:600}
+.tn{padding:3px 12px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tn:hover,.tn.sel{background:var(--hover)}.tg{display:inline-block;width:22px;height:22px;line-height:22px;text-align:center;color:var(--muted);border-radius:5px;vertical-align:middle;margin:-3px 2px -3px -4px}.tg.tgl{cursor:pointer}.tg.tgl:hover{background:var(--chip);color:var(--fg);box-shadow:inset 0 0 0 1px var(--line)}mark{background:#f5d76e;color:inherit;border-radius:2px}.tab.cur{font-weight:600}
 .pager{display:flex;gap:8px;padding:10px 16px}button.b{font:inherit;padding:5px 10px;border:1px solid var(--line);background:var(--bg);color:var(--fg);border-radius:6px;cursor:pointer}
 .empty{color:var(--muted);padding:24px 16px}.menu{position:absolute;right:0;top:calc(100% + 6px);min-width:220px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:6px;z-index:9;box-shadow:0 6px 24px rgba(0,0,0,.18)}.menu[hidden]{display:none}.menu .mh{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin-top:6px}.menu button,.menu select{text-align:left}.dayh{position:sticky;top:0;background:var(--bg);font-weight:600;font-size:13px;padding:10px 0 4px;border-bottom:1px solid var(--line);z-index:1}a{color:var(--accent)}
-@media (max-width:760px){main{grid-template-columns:1fr;grid-template-rows:40% 60%}#list{border-right:0;border-bottom:1px solid var(--line)}}
+@media (max-width:760px){main{grid-template-columns:1fr;grid-template-rows:40% 60%}#split{display:none}#list{border-bottom:1px solid var(--line)}}
 </style></head><body>
-<header><h1 id="name" role="link" tabindex="0" style="cursor:pointer" title="home: all links"><svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true" style="vertical-align:-5px;margin-right:6px"><circle cx="16" cy="16" r="16" fill="#2f6f5e"/><circle cx="16" cy="16" r="8.75" fill="none" stroke="#fff" stroke-width="3.5"/><circle cx="16" cy="16" r="3.5" fill="#fff"/></svg>ownurls</h1><nav hidden><button id="tSpace" class="on">Links</button><button id="tSearch">Search</button></nav>
+<header><h1 id="name" role="link" tabindex="0" style="cursor:pointer;line-height:1.1" title="home: all links"><svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true" style="vertical-align:-5px;margin-right:6px"><circle cx="16" cy="16" r="16" fill="#2f6f5e"/><circle cx="16" cy="16" r="8.75" fill="none" stroke="#fff" stroke-width="3.5"/><circle cx="16" cy="16" r="3.5" fill="#fff"/></svg>ownurls<div id="ver" style="font-size:11px;font-weight:400;color:var(--muted);margin-left:28px"></div></h1><nav hidden><button id="tSpace" class="on">Links</button><button id="tSearch">Search</button></nav>
 <input id="q" placeholder="Search urls, titles, groups, folders…" autofocus>
 <span id="treeCtl"><select id="mode" title="Filter hides non-matching nodes; Find keeps the tree and steps through matches"><option value="filter">filter tree</option><option value="find">find in tree</option></select>
 <button class=b id="prevM" title="previous match">‹</button><span id="mpos" class=m></span><button class=b id="nextM" title="next match (Enter)">›</button></span>
@@ -8232,7 +8233,7 @@ nav button.on{color:var(--fg);background:var(--chip)}input,select{font:inherit;p
 </div></span>
 <select id="sort" hidden><option value="rel">relevance</option><option value="time">newest</option></select></header>
 <div class="chips" id="chips"></div>
-<main><section id="list"></section><section id="detail"><div class="empty">Select a result or a moment.</div></section></main>
+<main><section id="list"></section><div id="split" title="drag to resize; double-click to reset"></div><section id="detail"><div class="empty">Select a result or a moment.</div></section></main>
 <script>
 const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const api=async(p,o={})=>{const u=new URL(p,location);for(const[k,v]of Object.entries(o))u.searchParams.set(k,v);const r=await fetch(u);return r.json()};
@@ -8295,7 +8296,7 @@ async function spaceView(){await loadTree();S.last=spaceView;const f=filt();cons
  const counts=h?h.counts:null;const filtering=f&&!find;const out=[];
  const render=n=>{if(filtering&&!counts[n.i])return;if(!ARCH&&n.k==='archived')return;const kids=(n.c||[]).filter(c=>(!filtering||counts[c.i])&&(ARCH||c.k!=='archived'));
   const open=OPEN.has(n.i)||(filtering&&!OPEN.has(-1-n.i));const total=ARCH?n.cnt:(n.now??n.cnt);const cnt=f&&counts?`${counts[n.i]||0}/${total}`:total;
-  out.push(`<div class="tn${SEL===n?' sel':''}${SCOPE===n?' scope':''}" data-i=${n.i} title="${n.cnt} links in ${n.places||n.cnt} places" style="padding-left:${8+n.d*16}px"><span class=tg data-t=${n.i}>${kids.length?(open?'▾':'▸'):'&nbsp;'}</span>${icon(n)} ${mark(n.n,f)} <span class=m>${cnt} · ${esc(n.m||'')}</span></div>`);
+  out.push(`<div class="tn${SEL===n?' sel':''}${SCOPE===n?' scope':''}" data-i=${n.i} title="${n.cnt} links in ${n.places||n.cnt} places" style="padding-left:${8+n.d*16}px">${kids.length?`<span class="tg tgl" data-t=${n.i} title="${open?'collapse':'expand'}">${open?'▾':'▸'}</span>`:'<span class=tg>&nbsp;</span>'}${icon(n)} ${mark(n.n,f)} <span class=m>${cnt} · ${esc(n.m||'')}</span></div>`);
   if(open)kids.forEach(render)};
  T.roots.forEach(render);
  const allCnt=f&&h?h.total+' places match':((ARCH?T.links:T.links_now)??'');
@@ -8385,7 +8386,19 @@ async function sourceDetail(id){const d=await api('/api/source',{id});
  <h3 style="font-size:13px">Mirrors: records identical to another source (first ${d.mirrors.length})</h3>${d.mirrors.map(x=>rec(x,true)).join('')||'<div class=m>none</div>'}
  <h3 style="font-size:13px">Bases with duplicates elsewhere (first ${d.bases.length})</h3>${d.bases.map(x=>rec(x,false)).join('')||'<div class=m>none</div>'}
  <h3 style="font-size:13px">Identical files (first ${d.files.length})</h3>${d.files.map(f=>`<div class=tab><div class=u>${esc(f.path)}</div><div class=m>${f.base_path===f.path?'':`<span class=mir>mirror of ${esc(f.base_path)}</span>`} · ${(f.size/1e3).toFixed(0)} kB · ${f.linked?'hard-linked':'marked'}</div></div>`).join('')||'<div class=m>none recorded; run <code>ownurls space gc --mark</code></div>'}`}
-let SPACE='';api('/api/sources').then(r=>{SPACE=r.name||'';if(S.view==='space'&&T)spaceView();$('#spaceName').textContent='space: '+(r.name||'');$('#name').title='space: '+(r.name||'');document.title='ownurls · '+(r.name||'')});render();
+let SPACE='';api('/api/sources').then(r=>{SPACE=r.name||'';
+ // 0.1.0-20261205T103826.37.main.g542096e.h58ac311abf47+scoopix -> 0.1.0 · 2026-12-05 10:38 · g542096e
+ const v=r.version||'',m=v.match(/^([^-]+)-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})\d*(?:\.\d+\.[^.]+\.(g[0-9a-f]+))?/);
+ $('#ver').textContent=m?`${m[1]} · ${m[2]}-${m[3]}-${m[4]} ${m[5]}:${m[6]}${m[7]?' · '+m[7]:''}`:v;$('#ver').title=v;if(S.view==='space'&&T)spaceView();$('#spaceName').textContent='space: '+(r.name||'');$('#name').title='space: '+(r.name||'');document.title='ownurls · '+(r.name||'')});render();
+// The separator between the tree and the links: drag to resize, remembered in this browser.
+(()=>{const main=document.querySelector('main'),sp=$('#split');
+ const set=px=>{if(px)main.style.setProperty('--left',px+'px');else main.style.removeProperty('--left')};
+ try{set(+localStorage.getItem('ownurls.left')||0)}catch(e){}
+ sp.onpointerdown=e=>{e.preventDefault();sp.setPointerCapture(e.pointerId);sp.classList.add('drag');
+  const x0=main.getBoundingClientRect().left;
+  sp.onpointermove=ev=>{const w=main.getBoundingClientRect().width;set(Math.round(Math.min(Math.max(ev.clientX-x0,160),w-240)))};
+  sp.onpointerup=ev=>{sp.classList.remove('drag');sp.onpointermove=sp.onpointerup=null;const v=parseInt(main.style.getPropertyValue('--left'))||0;try{localStorage.setItem('ownurls.left',v)}catch(e){}}};
+ sp.ondblclick=()=>{set(0);try{localStorage.removeItem('ownurls.left')}catch(e){}}})();
 // Home: all links, no search, nothing selected.
 const home=()=>{$('#q').value='';SEL=null;SCOPE=null;FI=0;OFF=0;CUR=null;HQ=null;HIT=null;tabs('space')};
 $('#name').onclick=home;$('#name').onkeydown=e=>{if(e.key==='Enter')home()};
