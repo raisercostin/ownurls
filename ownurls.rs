@@ -7237,8 +7237,10 @@ pub struct Node {
     /// End of this node's subtree in pre-order (exclusive).
     pub end: usize,
     pub kids: Vec<usize>,
-    /// Urls in the subtree.
+    /// Url places in the subtree (a url in three tabs counts three times).
     pub cnt: usize,
+    /// Different urls in the subtree: what the Links list shows for this node.
+    pub links: usize,
     /// Lowercase text searched: own name/url, plus history entries for urls.
     pub q: String,
     pub profile: usize,
@@ -7269,7 +7271,39 @@ impl Flat {
             let id = f.add(r, None, p);
             f.roots.push(id);
         }
+        f.count_links();
         f
+    }
+
+    /// Different urls under each container: one pass over each subtree with a reused set
+    /// (about nodes × depth work, done once per tree).
+    fn count_links(&mut self) {
+        let mut ids: HashMap<&str, u32> = HashMap::new();
+        let url_id: Vec<u32> = self
+            .nodes
+            .iter()
+            .map(|n| match (is_url(&n.k), n.u.as_deref()) {
+                (true, Some(u)) => {
+                    let next = ids.len() as u32 + 1;
+                    *ids.entry(u).or_insert(next)
+                }
+                _ => 0,
+            })
+            .collect();
+        let mut set = std::collections::HashSet::new();
+        let links: Vec<usize> = (0..self.nodes.len())
+            .map(|i| {
+                if !is_box(&self.nodes[i].k) {
+                    return self.nodes[i].links;
+                }
+                set.clear();
+                set.extend(url_id[i..self.nodes[i].end].iter().copied().filter(|&x| x != 0));
+                set.len()
+            })
+            .collect();
+        for (n, l) in self.nodes.iter_mut().zip(links) {
+            n.links = l;
+        }
     }
 
     fn add(&mut self, v: &Value, parent: Option<usize>, profile: usize) -> usize {
@@ -7284,7 +7318,7 @@ impl Flat {
             }
         }
         let id = self.nodes.len();
-        self.nodes.push(Node { k: k.clone(), n, u: s("u"), t: s("t"), m: s("m"), parent, end: 0, kids: Vec::new(), cnt: usize::from(is_url(&k)), q, profile });
+        self.nodes.push(Node { k: k.clone(), n, u: s("u"), t: s("t"), m: s("m"), parent, end: 0, kids: Vec::new(), cnt: usize::from(is_url(&k)), links: usize::from(is_url(&k)), q, profile });
         for c in v["c"].as_array().into_iter().flatten() {
             let cid = self.add(c, Some(id), profile);
             self.nodes[id].kids.push(cid);
@@ -7299,7 +7333,7 @@ impl Flat {
         fn box_json(f: &Flat, i: usize) -> Value {
             let n = &f.nodes[i];
             let kids: Vec<Value> = n.kids.iter().filter(|&&c| is_box(&f.nodes[c].k)).map(|&c| box_json(f, c)).collect();
-            let mut o = json!({"i": i, "k": n.k, "n": n.n, "cnt": n.cnt});
+            let mut o = json!({"i": i, "k": n.k, "n": n.n, "cnt": n.links, "places": n.cnt});
             if let Some(m) = &n.m {
                 o["m"] = json!(m);
             }
@@ -7433,6 +7467,7 @@ mod tests {
         let f = Flat::from_tree(&tree);
         let c = f.containers();
         assert_eq!(c["roots"][0]["cnt"], 2);
+        assert_eq!(c["roots"][0]["places"], 2);
         assert_eq!(c["roots"][0]["c"][0]["c"][0]["n"], "work");
         assert!(c["roots"][0]["c"][0]["c"][0].get("c").is_none(), "urls are not in the container tree");
         // A container name match brings its urls; history text matches the tab.
@@ -7465,6 +7500,8 @@ mod tests {
         assert_eq!(names, ["A now", "B", "C"], "newest place of each url, newest first");
         assert_eq!((r["total"].as_u64(), r["rows"][0]["places"].as_u64()), (Some(3), Some(2)));
         assert_eq!(f.urls(None, "", None, "tree", 0, 10, None)["total"], 4, "tree order keeps every place");
+        let c = f.containers();
+        assert_eq!((c["roots"][0]["cnt"].as_u64(), c["roots"][0]["places"].as_u64()), (Some(3), Some(4)), "the tree counts links like the list");
     }
 }
 }
@@ -8047,19 +8084,28 @@ nav button.on{color:var(--fg);background:var(--chip)}input,select{font:inherit;p
 .tn.scope{outline:1px dashed var(--accent)}#treeCtl{display:flex;gap:4px;align-items:center}
 .tn{padding:3px 12px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tn:hover,.tn.sel{background:var(--hover)}.tg{display:inline-block;width:16px;color:var(--muted)}mark{background:#f5d76e;color:inherit;border-radius:2px}.tab.cur{font-weight:600}
 .pager{display:flex;gap:8px;padding:10px 16px}button.b{font:inherit;padding:5px 10px;border:1px solid var(--line);background:var(--bg);color:var(--fg);border-radius:6px;cursor:pointer}
-.empty{color:var(--muted);padding:24px 16px}.dayh{position:sticky;top:0;background:var(--bg);font-weight:600;font-size:13px;padding:10px 0 4px;border-bottom:1px solid var(--line);z-index:1}a{color:var(--accent)}
+.empty{color:var(--muted);padding:24px 16px}.menu{position:absolute;right:0;top:calc(100% + 6px);min-width:220px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:6px;z-index:9;box-shadow:0 6px 24px rgba(0,0,0,.18)}.menu[hidden]{display:none}.menu .mh{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin-top:6px}.menu button,.menu select{text-align:left}.dayh{position:sticky;top:0;background:var(--bg);font-weight:600;font-size:13px;padding:10px 0 4px;border-bottom:1px solid var(--line);z-index:1}a{color:var(--accent)}
 @media (max-width:760px){main{grid-template-columns:1fr;grid-template-rows:40% 60%}#list{border-right:0;border-bottom:1px solid var(--line)}}
 </style></head><body>
-<header><h1 id="name">ownurls</h1><nav><button id="tSpace" class="on" title="every url ever, last active first; the tree filters">Links</button><button id="tSearch" style="display:none">Search</button><span class="m" style="margin-left:10px">raw data:</span><button id="tMoments" title="every capture of what was open, as captured">Snapshots</button><button id="tSources" title="the imports the space holds byte for byte">Captures<span id="nSources" class="m"></span></button></nav>
+<header><h1 id="name"><svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true" style="vertical-align:-5px;margin-right:6px"><circle cx="16" cy="16" r="16" fill="#2f6f5e"/><circle cx="16" cy="16" r="8.75" fill="none" stroke="#fff" stroke-width="3.5"/><circle cx="16" cy="16" r="3.5" fill="#fff"/></svg>ownurls</h1><nav><button id="tSpace" class="on" title="every url ever, last active first; the tree filters">Links</button><button id="tSearch" style="display:none">Search</button></nav>
 <input id="q" placeholder="Search urls, titles, groups, folders…" autofocus>
 <span id="treeCtl"><select id="mode" title="Filter hides non-matching nodes; Find keeps the tree and steps through matches"><option value="filter">filter tree</option><option value="find">find in tree</option></select>
 <button class=b id="prevM" title="previous match">‹</button><span id="mpos" class=m></span><button class=b id="nextM" title="next match (Enter)">›</button></span>
-<select id="src"><option value="">all sources</option><option value="chrome">chrome</option><option value="session-buddy">session-buddy</option></select>
-<select id="sort"><option value="rel">relevance</option><option value="time">newest</option></select>
+<span style="margin-left:auto;position:relative"><button class=b id="cog" title="settings: raw data, import, backup, log" aria-haspopup="true">⚙</button>
+<div id="menu" class="menu" hidden>
+<div class="m" id="spaceName"></div>
+<div class="mh">Raw data</div>
+<button class=b id="tMoments" title="every capture of what was open, as captured">Snapshots</button>
+<button class=b id="tSources" title="the imports the space holds byte for byte">Captures<span id="nSources" class="m"></span></button>
+<select id="src" title="snapshots of"><option value="">all sources</option><option value="chrome">chrome</option><option value="session-buddy">session-buddy</option></select>
+<div class="mh">Import</div>
 <button class=b id="jChrome" title="Import this user's Chrome now (all profiles) into the space">Snapshot Chrome</button>
 <button class=b id="jSb" title="Look for new Session Buddy backups in Downloads and the folders you imported from, and import them">Scan Session Buddy</button>
+<div class="mh">Safety</div>
 <button class=b id="jBackup" title="Copy data/ to the remembered backup destination (ownurls space backup; never deletes on the backup side)">Backup</button>
-<a href="/log" target="_blank" class="m" title="what ownurls printed: index progress, errors">log</a></header>
+<a href="/log" target="_blank" title="what ownurls printed: index progress, errors">Log ↗</a>
+</div></span>
+<select id="sort" hidden><option value="rel">relevance</option><option value="time">newest</option></select></header>
 <div class="chips" id="chips"></div>
 <main><section id="list"></section><section id="detail"><div class="empty">Select a result or a moment.</div></section></main>
 <script>
@@ -8117,16 +8163,19 @@ async function spaceView(){await loadTree();S.last=spaceView;const f=filt();cons
  CUR=null;if(find&&h&&h.order.length){FI=Math.min(FI,h.order.length-1);const [leaf,box]=h.order[FI];CUR=leaf;const b=T.byId.get(box);for(let x=b;x;x=x.p){OPEN.add(x.i);OPEN.delete(-1-x.i)}SEL=b;OFF=0}
  $('#mpos').textContent=f&&h?(find?(h.order.length?`${FI+1}/${h.total}`:'0/0'):`${h.total} urls`):'';
  const scope=SCOPE?` <button class=chip id=scopeX title="search the whole space again">within: ${esc(SCOPE.n)} ✕</button>`:'';
- $('#chips').innerHTML=(f&&h?`<span class=m>${h.total} urls match${find?' · Enter / ‹ › step through them':''}</span>`:`<span class=m>every url ever, last active first · the tree filters: device → Current / Archived → window → group · saved groups · bookmarks · history · other pages · newest capture ${esc(T.source||'')}</span>`)+scope;
+ $('#chips').innerHTML=(f&&h?`<span class=m>${h.total} urls match${find?' · Enter / ‹ › step through them':''}</span>`:'')+scope;
  const sx=$('#scopeX');if(sx)sx.onclick=()=>{SCOPE=null;FI=0;spaceView()};
  const counts=h?h.counts:null;const filtering=f&&!find;const out=[];
  const render=n=>{if(filtering&&!counts[n.i])return;const kids=(n.c||[]).filter(c=>!filtering||counts[c.i]);
   const open=OPEN.has(n.i)||(filtering&&!OPEN.has(-1-n.i));const cnt=f&&counts?`${counts[n.i]||0}/${n.cnt}`:n.cnt;
-  out.push(`<div class="tn${SEL===n?' sel':''}${SCOPE===n?' scope':''}" data-i=${n.i} style="padding-left:${8+n.d*16}px"><span class=tg data-t=${n.i}>${kids.length?(open?'▾':'▸'):'&nbsp;'}</span>${icon(n)} ${mark(n.n,f)} <span class=m>${cnt} · ${esc(n.m||'')}</span></div>`);
+  out.push(`<div class="tn${SEL===n?' sel':''}${SCOPE===n?' scope':''}" data-i=${n.i} title="${n.cnt} links in ${n.places||n.cnt} places" style="padding-left:${8+n.d*16}px"><span class=tg data-t=${n.i}>${kids.length?(open?'▾':'▸'):'&nbsp;'}</span>${icon(n)} ${mark(n.n,f)} <span class=m>${cnt} · ${esc(n.m||'')}</span></div>`);
   if(open)kids.forEach(render)};
  T.roots.forEach(render);
+ const allCnt=T.roots.reduce((a,n)=>a+(f&&counts?(counts[n.i]||0):n.cnt),0);
+ out.unshift(`<div class="tn${!SEL?' sel':''}" data-all=1 style="padding-left:8px" title="every profile and device: what the search covers when this is selected"><span class=tg>&nbsp;</span>🔗 All links <span class=m>${f&&counts?allCnt+' places match':''}</span></div>`);
  $('#list').innerHTML=out.join('')||'<div class=empty>No matches.</div>';
- $('#list').querySelectorAll('.tn').forEach(el=>el.onclick=e=>{const n=T.byId.get(+el.dataset.i);
+ const all=$('#list').querySelector('[data-all]');if(all)all.onclick=()=>{SEL=null;SCOPE=null;OFF=0;CUR=null;spaceView()};
+ $('#list').querySelectorAll('.tn[data-i]').forEach(el=>el.onclick=e=>{const n=T.byId.get(+el.dataset.i);
   if(e.target.dataset.t!==undefined){if(OPEN.has(n.i)){OPEN.delete(n.i);OPEN.add(-1-n.i)}else{OPEN.add(n.i);OPEN.delete(-1-n.i)}return spaceView()}
   SEL=n;OFF=0;CUR=null;$('#list').querySelectorAll('.tn.sel').forEach(x=>x.classList.remove('sel'));el.classList.add('sel');urlPanel()});
  await urlPanel();if(CUR&&SEL){const el=$('#list').querySelector(`[data-i="${SEL.i}"]`);if(el)el.scrollIntoView({block:'nearest'})}}
@@ -8209,7 +8258,12 @@ async function sourceDetail(id){const d=await api('/api/source',{id});
  <h3 style="font-size:13px">Mirrors: records identical to another source (first ${d.mirrors.length})</h3>${d.mirrors.map(x=>rec(x,true)).join('')||'<div class=m>none</div>'}
  <h3 style="font-size:13px">Bases with duplicates elsewhere (first ${d.bases.length})</h3>${d.bases.map(x=>rec(x,false)).join('')||'<div class=m>none</div>'}
  <h3 style="font-size:13px">Identical files (first ${d.files.length})</h3>${d.files.map(f=>`<div class=tab><div class=u>${esc(f.path)}</div><div class=m>${f.base_path===f.path?'':`<span class=mir>mirror of ${esc(f.base_path)}</span>`} · ${(f.size/1e3).toFixed(0)} kB · ${f.linked?'hard-linked':'marked'}</div></div>`).join('')||'<div class=m>none recorded; run <code>ownurls space gc --mark</code></div>'}`}
-api('/api/sources').then(r=>{$('#name').textContent=r.name||'ownurls';document.title='ownurls · '+(r.name||'')});render();
+api('/api/sources').then(r=>{$('#spaceName').textContent='space: '+(r.name||'');$('#name').title='space: '+(r.name||'');document.title='ownurls · '+(r.name||'')});render();
+// Settings menu: opens on the cog, closes on a choice, outside click or Escape.
+$('#cog').onclick=e=>{e.stopPropagation();$('#menu').hidden=!$('#menu').hidden};
+document.addEventListener('click',e=>{if(!$('#menu').hidden&&!$('#menu').contains(e.target))$('#menu').hidden=true});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')$('#menu').hidden=true});
+$('#menu').querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>{$('#menu').hidden=true}));
 </script></body></html>"##;
 
 #[cfg(test)]

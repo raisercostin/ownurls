@@ -126,3 +126,41 @@ although the space holds every capture.
 - On the real space: OnePlus has 2 current pages and 3408 archived (its 4975 tabs hold 3410 different
   urls). Links holds 56358 urls. Tests `last_active_lists_each_url_once_with_its_places`; 44 tests pass.
 - Still open: act53 (facets, virtual taxonomies). The old Search code is hidden, not removed.
+
+## Feedback round (user, 2026-12-05, verbatim)
+
+> so for an url we also have a close moment that might be different than the last active moment. later we
+> could filter by such dates. saved tab groups could also be current and archived. probably also all
+> others. bookmarks.
+>
+> is strange that on person1 i see a 74125 but on right 26682 links.
+>
+> also how can i say search in all profiles.
+>
+> not sure what this line is for every url ever, last active first · the tree filters: ...
+>
+> anyway the confirmation of last import is by what is the first url shown that should be the latest
+
+> move snapshots and captures under a settings cog rogether with: Chrome Snapshot, Session Buddy Scan,
+> Backup, link to logs. show the logo instead of raiser urls. and put there the name of the app. should we
+> keep it ownurls?
+
+Done:
+- Tree nodes count different links, the same number the list shows (Person 1: 26682 links in 74125
+  places, the places on hover).
+- An "All links" row at the top of the tree, selected by default, covers every profile and device.
+- The description line is removed: the first link shown confirms the newest capture.
+- The header shows the green target logo and "ownurls". The space name is in the tooltip and the menu.
+- A settings cog holds:
+  - Raw data: Snapshots, Captures, and the source filter;
+  - Import: Snapshot Chrome, Scan Session Buddy;
+  - Safety: Backup, Log.
+
+Next:
+- **Close time per url**, separate from last active:
+  - exact from recently-closed (`closed_at`);
+  - otherwise "closed between capture X (last seen open) and capture Y (gone)".
+  - Later, filter by these dates (act53 facets).
+- **Current / Archived for saved tab groups, bookmarks and the other nodes:** Archived means present in an
+  earlier capture and deleted since. The items table already holds bookmarks and saved-group tabs from
+  every import.
