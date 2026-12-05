@@ -6055,10 +6055,10 @@ fn earlier_devices(c: &Connection, dir: &str, now: &std::collections::HashSet<St
     Ok(out)
 }
 
-/// Urls of the url nodes in a tree.
+/// Urls held by a tree: url nodes and the back/forward entries in their history.
 fn tree_urls<'a>(v: &'a Value, out: &mut std::collections::HashSet<&'a str>) {
     if let (Some(k), Some(u)) = (v["k"].as_str(), v["u"].as_str()) {
-        if crate::treeview::URL_KINDS.contains(&k) {
+        if crate::treeview::URL_KINDS.contains(&k) || k == "nav" {
             out.insert(u);
         }
     }
@@ -6099,6 +6099,89 @@ fn apply_active(v: &mut Value, active: &HashMap<String, String>) {
             apply_active(c, active);
         }
     }
+}
+
+/// Chrome item kinds kept from every capture, the tree section that shows them, and the node kind.
+const ARCHIVED_SECTIONS: [(&str, &str, &str, &str); 7] = [
+    ("bookmark", "bookmarks", "Bookmarks", "bookmark"),
+    ("saved_group_tab", "saved_groups", "Saved tab groups", "tab"),
+    ("closed_tab", "recently_closed", "Recently closed", "tab"),
+    ("shortcut", "shortcuts", "Omnibox shortcuts", "shortcut"),
+    ("search", "searchs", "Searches typed", "search"),
+    ("download", "downloads", "Downloads", "download"),
+    ("top_site", "top_sites", "Top sites", "top_site"),
+];
+
+/// Chrome's own bookkeeping lists, grouped per profile under "Internal": (section kind, name there).
+const INTERNAL_SECTIONS: [(&str, &str); 4] =
+    [("recently_closed", "Chrome recently closed"), ("searchs", "Chrome searches typed"), ("shortcuts", "Chrome omnibox shortcuts"), ("top_sites", "Chrome top sites")];
+
+/// Move Chrome's internal lists of each profile under one "Internal" node, after the structure the
+/// user made (devices, saved groups, bookmarks) and their browsing (history, journeys).
+fn group_internal(roots: &mut [Value]) {
+    for root in roots.iter_mut().filter(|r| r["m"].as_str().is_some_and(|m| m.starts_with("Chrome profile "))) {
+        let Some(list) = root["c"].as_array_mut() else { continue };
+        let mut internal = Vec::new();
+        let mut keep = Vec::new();
+        for mut k in std::mem::take(list) {
+            match INTERNAL_SECTIONS.iter().find(|(kind, _)| k["k"] == *kind) {
+                Some((_, name)) => {
+                    k["n"] = json!(name);
+                    internal.push(k);
+                }
+                None => keep.push(k),
+            }
+        }
+        if !internal.is_empty() {
+            let n = internal.len();
+            keep.push(container("internal", "Internal", format!("{n} of Chrome's own lists"), internal));
+        }
+        *list = keep;
+    }
+}
+
+/// Each profile section (bookmarks, saved groups, recently closed, ...) gets an Archived part: what
+/// earlier captures held there and the newest no longer does (a deleted bookmark, an older closed
+/// tab), newest first, each url once.
+fn add_archived_sections(c: &Connection, roots: &mut [Value]) -> Result<()> {
+    let kinds = ARCHIVED_SECTIONS.iter().map(|s| format!("'{}'", s.0)).collect::<Vec<_>>().join(",");
+    let mut st = c.prepare(&format!("SELECT kind, url, title, coalesce(time, last_seen) AS t, context FROM items WHERE source_kind='chrome' AND url != '' AND kind IN ({kinds}) ORDER BY t DESC"))?;
+    let rows: Vec<(String, String, Option<String>, Option<String>, Option<String>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.filter_map(|r| r.ok()).collect();
+    for root in roots.iter_mut().filter(|r| r["m"].as_str().is_some_and(|m| m.starts_with("Chrome profile "))) {
+        // Item contexts start with the profile's name: "Person 1 · recently closed tab".
+        let prefix = format!("{} · ", root["n"].as_str().unwrap_or("").split(" · ").next().unwrap_or(""));
+        for (kind, section, title, node_kind) in ARCHIVED_SECTIONS {
+            let kids = root["c"].as_array().cloned().unwrap_or_default();
+            let at = kids.iter().position(|k| k["k"] == section);
+            let held: std::collections::HashSet<String> = {
+                let mut h = std::collections::HashSet::new();
+                if let Some(i) = at {
+                    tree_urls(&kids[i], &mut h);
+                }
+                h.into_iter().map(str::to_string).collect()
+            };
+            let mut once = std::collections::HashSet::new();
+            let archived: Vec<Value> = rows
+                .iter()
+                .filter(|(k, u, _, _, ctx)| k == kind && ctx.as_deref().is_some_and(|x| x.starts_with(&prefix)) && !held.contains(u) && once.insert(u.clone()))
+                .map(|(_, u, t, time, _)| Value::Object(with(with(node(node_kind, t.clone().filter(|x| !x.is_empty()).unwrap_or(u.clone())), "u", json!(u)), "t", json!(time))))
+                .collect();
+            if archived.is_empty() {
+                continue;
+            }
+            let n = archived.len();
+            let part = container("archived", "Archived", format!("{n} from earlier captures, no longer in the newest"), archived);
+            let list = root["c"].as_array_mut().expect("profile children");
+            match at {
+                Some(i) => match list[i]["c"].as_array_mut() {
+                    Some(c) => c.push(part),
+                    None => list[i]["c"] = json!([part]),
+                },
+                None => list.push(container(section, title, "only in earlier captures".into(), vec![part])),
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn full_tree(space: &Space, c: &Connection) -> Result<Value> {
@@ -6302,6 +6385,9 @@ pub fn full_tree(space: &Space, c: &Connection) -> Result<Value> {
         roots.push(container("profile", "Session Buddy", "backups".into(), kids));
     }
     timing("session buddy");
+    add_archived_sections(c, &mut roots)?;
+    group_internal(&mut roots);
+    timing("archived sections");
     // Every url ever is somewhere in the tree: what the nodes above don't hold (bookmarks deleted
     // since, older closed tabs, ...) goes under "Other pages", newest first.
     let others: Vec<Value> = {
@@ -6318,7 +6404,7 @@ pub fn full_tree(space: &Space, c: &Connection) -> Result<Value> {
     };
     if !others.is_empty() {
         let n = others.len();
-        roots.push(container("others", "Other pages", format!("{n} urls from earlier captures not placed above (deleted bookmarks, older closed tabs, ...)"), others));
+        roots.push(container("others", "Other pages", format!("{n} urls no other node holds"), others));
     }
     timing("other pages");
     let active = active_from_visits(c)?;
@@ -7241,12 +7327,19 @@ pub struct Node {
     pub cnt: usize,
     /// Different urls in the subtree: what the Links list shows for this node.
     pub links: usize,
+    /// The same without archived places (the Archived switch off).
+    pub links_now: usize,
+    /// Inside an Archived part: from earlier captures, no longer in the newest.
+    pub archived: bool,
     /// Lowercase text searched: own name/url, plus history entries for urls.
     pub q: String,
     pub profile: usize,
 }
 
 pub struct Flat {
+    /// Different urls in the whole tree (the "All links" count), and without archived places.
+    pub links: usize,
+    pub links_now: usize,
     pub nodes: Vec<Node>,
     pub roots: Vec<usize>,
     pub profiles: Vec<String>,
@@ -7261,9 +7354,14 @@ fn is_box(k: &str) -> bool {
     !is_url(k) && k != "nav"
 }
 
+/// A place of a link: a url node, or an entry in a tab's back/forward history.
+fn is_place(k: &str) -> bool {
+    is_url(k) || k == "nav"
+}
+
 impl Flat {
     pub fn from_tree(tree: &Value) -> Flat {
-        let mut f = Flat { nodes: Vec::new(), roots: Vec::new(), profiles: Vec::new(), source: tree["source"].as_str().map(str::to_string) };
+        let mut f = Flat { links: 0, links_now: 0, nodes: Vec::new(), roots: Vec::new(), profiles: Vec::new(), source: tree["source"].as_str().map(str::to_string) };
         for r in tree["roots"].as_array().into_iter().flatten() {
             let profile = r["m"].as_str().and_then(|m| m.strip_prefix("Chrome profile ")).unwrap_or("").to_string();
             f.profiles.push(profile);
@@ -7282,7 +7380,7 @@ impl Flat {
         let url_id: Vec<u32> = self
             .nodes
             .iter()
-            .map(|n| match (is_url(&n.k), n.u.as_deref()) {
+            .map(|n| match (is_place(&n.k), n.u.as_deref()) {
                 (true, Some(u)) => {
                     let next = ids.len() as u32 + 1;
                     *ids.entry(u).or_insert(next)
@@ -7290,20 +7388,24 @@ impl Flat {
                 _ => 0,
             })
             .collect();
+        drop(ids);
+        let archived: Vec<bool> = self.nodes.iter().map(|n| n.archived).collect();
         let mut set = std::collections::HashSet::new();
-        let links: Vec<usize> = (0..self.nodes.len())
-            .map(|i| {
-                if !is_box(&self.nodes[i].k) {
-                    return self.nodes[i].links;
-                }
-                set.clear();
-                set.extend(url_id[i..self.nodes[i].end].iter().copied().filter(|&x| x != 0));
-                set.len()
-            })
+        let mut count = |lo: usize, hi: usize, with_archived: bool| {
+            set.clear();
+            set.extend((lo..hi).filter(|&j| url_id[j] != 0 && (with_archived || !archived[j])).map(|j| url_id[j]));
+            set.len()
+        };
+        let counts: Vec<(usize, usize)> = (0..self.nodes.len())
+            .map(|i| if is_box(&self.nodes[i].k) { (count(i, self.nodes[i].end, true), count(i, self.nodes[i].end, false)) } else { (self.nodes[i].links, self.nodes[i].links_now) })
             .collect();
-        for (n, l) in self.nodes.iter_mut().zip(links) {
+        let (all, now) = (count(0, self.nodes.len(), true), count(0, self.nodes.len(), false));
+        for (n, (l, ln)) in self.nodes.iter_mut().zip(counts) {
             n.links = l;
+            n.links_now = ln;
         }
+        self.links = all;
+        self.links_now = now;
     }
 
     fn add(&mut self, v: &Value, parent: Option<usize>, profile: usize) -> usize {
@@ -7318,7 +7420,9 @@ impl Flat {
             }
         }
         let id = self.nodes.len();
-        self.nodes.push(Node { k: k.clone(), n, u: s("u"), t: s("t"), m: s("m"), parent, end: 0, kids: Vec::new(), cnt: usize::from(is_url(&k)), links: usize::from(is_url(&k)), q, profile });
+        let archived = k == "archived" || parent.is_some_and(|p| self.nodes[p].archived);
+        let one = usize::from(is_url(&k));
+        self.nodes.push(Node { k: k.clone(), n, u: s("u"), t: s("t"), m: s("m"), parent, end: 0, kids: Vec::new(), cnt: one, links: one, links_now: if archived { 0 } else { one }, archived, q, profile });
         for c in v["c"].as_array().into_iter().flatten() {
             let cid = self.add(c, Some(id), profile);
             self.nodes[id].kids.push(cid);
@@ -7333,7 +7437,7 @@ impl Flat {
         fn box_json(f: &Flat, i: usize) -> Value {
             let n = &f.nodes[i];
             let kids: Vec<Value> = n.kids.iter().filter(|&&c| is_box(&f.nodes[c].k)).map(|&c| box_json(f, c)).collect();
-            let mut o = json!({"i": i, "k": n.k, "n": n.n, "cnt": n.links, "places": n.cnt});
+            let mut o = json!({"i": i, "k": n.k, "n": n.n, "cnt": n.links, "now": n.links_now, "places": n.cnt});
             if let Some(m) = &n.m {
                 o["m"] = json!(m);
             }
@@ -7342,12 +7446,12 @@ impl Flat {
             }
             o
         }
-        json!({"source": self.source, "roots": self.roots.iter().map(|&r| box_json(self, r)).collect::<Vec<_>>()})
+        json!({"source": self.source, "links": self.links, "links_now": self.links_now, "roots": self.roots.iter().map(|&r| box_json(self, r)).collect::<Vec<_>>()})
     }
 
     /// Urls matching `q` in pre-order. A container whose name matches contributes all its urls.
     /// `scope` limits the search to one subtree (the scope's own name does not count as a match).
-    pub fn hits(&self, q: &str, scope: Option<usize>) -> Vec<usize> {
+    pub fn hits(&self, q: &str, scope: Option<usize>, archived: bool) -> Vec<usize> {
         let q = q.to_lowercase();
         let (lo, hi) = scope.map(|s| (s, self.nodes[s].end)).unwrap_or((0, self.nodes.len()));
         let mut out = Vec::new();
@@ -7364,12 +7468,15 @@ impl Flat {
             }
             i += 1;
         }
+        if !archived {
+            out.retain(|&i| !self.nodes[i].archived);
+        }
         out
     }
 
     /// Hit counts per container and the ordered hits (url, its container) for find mode.
-    pub fn hits_json(&self, q: &str, scope: Option<usize>) -> Value {
-        let hits = self.hits(q, scope);
+    pub fn hits_json(&self, q: &str, scope: Option<usize>, archived: bool) -> Value {
+        let hits = self.hits(q, scope, archived);
         let mut counts: HashMap<usize, usize> = HashMap::new();
         for &h in &hits {
             let mut p = self.nodes[h].parent;
@@ -7402,13 +7509,26 @@ impl Flat {
 
     /// One page of urls under `node` (all when None), filtered by `q`, in tree / time / host order.
     /// With `focus`, the page containing that url is returned.
-    pub fn urls(&self, node: Option<usize>, q: &str, scope: Option<usize>, order: &str, offset: usize, limit: usize, focus: Option<usize>) -> Value {
+    #[allow(clippy::too_many_arguments)]
+    pub fn urls(&self, node: Option<usize>, q: &str, scope: Option<usize>, order: &str, offset: usize, limit: usize, focus: Option<usize>, archived: bool) -> Value {
         let (lo, hi) = node.map(|s| (s, self.nodes[s].end)).unwrap_or((0, self.nodes.len()));
-        let mut list: Vec<usize> = if q.is_empty() { (lo..hi).filter(|&i| is_url(&self.nodes[i].k)).collect() } else { self.hits(q, scope).into_iter().filter(|&i| i >= lo && i < hi).collect() };
+        let mut list: Vec<usize> = if q.is_empty() { (lo..hi).filter(|&i| is_url(&self.nodes[i].k)).collect() } else { self.hits(q, scope, archived).into_iter().filter(|&i| i >= lo && i < hi).collect() };
+        // Links (last active) also lists pages seen only in a tab's back/forward history.
+        if order == "time" {
+            if q.is_empty() {
+                list.extend((lo..hi).filter(|&i| self.nodes[i].k == "nav"));
+            } else {
+                let q = q.to_lowercase();
+                list.extend((lo..hi).filter(|&i| self.nodes[i].k == "nav" && format!("{} {}", self.nodes[i].n, self.nodes[i].u.as_deref().unwrap_or("")).to_lowercase().contains(&q)));
+            }
+        }
         match order {
             "time" => list.sort_by(|a, b| self.nodes[*b].t.cmp(&self.nodes[*a].t)),
             "host" => list.sort_by_key(|&i| (Self::host(self.nodes[i].u.as_deref().unwrap_or("")), i)),
             _ => {}
+        }
+        if !archived {
+            list.retain(|&i| !self.nodes[i].archived);
         }
         // Last active first lists each url once (its most recent place), with the number of places.
         let mut places: HashMap<&str, usize> = HashMap::new();
@@ -7466,24 +7586,24 @@ mod tests {
                 {"k": "tab", "n": "B", "u": "https://b.com/y", "t": "2026-01-03"}]}]}]});
         let f = Flat::from_tree(&tree);
         let c = f.containers();
-        assert_eq!(c["roots"][0]["cnt"], 2);
+        assert_eq!(c["roots"][0]["cnt"], 3, "a.ro, b.com and old.ro from A's back/forward history");
         assert_eq!(c["roots"][0]["places"], 2);
         assert_eq!(c["roots"][0]["c"][0]["c"][0]["n"], "work");
         assert!(c["roots"][0]["c"][0]["c"][0].get("c").is_none(), "urls are not in the container tree");
         // A container name match brings its urls; history text matches the tab.
-        assert_eq!(f.hits("wor", None).len(), 1);
-        assert_eq!(f.hits("old.ro", None).len(), 1);
-        let r = f.urls(None, "", None, "time", 0, 10, None);
+        assert_eq!(f.hits("wor", None, true).len(), 1);
+        assert_eq!(f.hits("old.ro", None, true).len(), 1);
+        let r = f.urls(None, "", None, "time", 0, 10, None, true);
         assert_eq!(r["rows"][0]["n"], "B");
         assert_eq!(r["rows"][0]["places"], 1);
         assert_eq!(r["rows"][1]["rec"], 1);
         assert_eq!(r["rows"][1]["profile"], "Default");
         assert_eq!(r["rows"][1]["crumbs"], "P › Main › work");
-        let h = f.urls(None, "", None, "host", 0, 10, None);
+        let h = f.urls(None, "", None, "host", 0, 10, None, true);
         assert_eq!(h["hosts"][0][0], "a.ro");
         let a = r["rows"][1]["i"].as_u64().unwrap() as usize;
         assert_eq!(f.nav(a).as_array().unwrap().len(), 2);
-        let p = f.urls(None, "", None, "tree", 0, 1, Some(a + 3));
+        let p = f.urls(None, "", None, "tree", 0, 1, Some(a + 3), true);
         assert_eq!(p["offset"], 1, "focus selects the page that holds the url");
     }
 
@@ -7495,13 +7615,18 @@ mod tests {
                                                      {"k": "tab", "n": "B", "u": "https://b.example/", "t": "2026-11-20T10:00:00Z"}]},
             {"k": "others", "n": "Other pages", "c": [{"k": "page", "n": "C", "u": "https://c.example/", "t": "2025-01-01T00:00:00Z"}]}]}]});
         let f = Flat::from_tree(&tree);
-        let r = f.urls(None, "", None, "time", 0, 10, None);
+        let r = f.urls(None, "", None, "time", 0, 10, None, true);
         let names: Vec<&str> = r["rows"].as_array().unwrap().iter().map(|x| x["n"].as_str().unwrap()).collect();
         assert_eq!(names, ["A now", "B", "C"], "newest place of each url, newest first");
         assert_eq!((r["total"].as_u64(), r["rows"][0]["places"].as_u64()), (Some(3), Some(2)));
-        assert_eq!(f.urls(None, "", None, "tree", 0, 10, None)["total"], 4, "tree order keeps every place");
+        assert_eq!(f.urls(None, "", None, "tree", 0, 10, None, true)["total"], 4, "tree order keeps every place");
         let c = f.containers();
         assert_eq!((c["roots"][0]["cnt"].as_u64(), c["roots"][0]["places"].as_u64()), (Some(3), Some(4)), "the tree counts links like the list");
+        assert_eq!(c["links"], 3, "All links: different urls of the whole tree");
+        assert_eq!(c["links_now"], 2, "without archived places: A (current) and C (Other pages is not archived)");
+        let off = f.urls(None, "", None, "time", 0, 10, None, false);
+        let names: Vec<&str> = off["rows"].as_array().unwrap().iter().map(|x| x["n"].as_str().unwrap()).collect();
+        assert_eq!(names, ["A now", "C"], "Archived off hides archived places");
     }
 }
 }
@@ -7642,7 +7767,7 @@ fn handle(space_root: &std::path::Path, mut stream: TcpStream) -> Result<()> {
         "/api/urls" => {
             let v = cached_view(&space, &c)?;
             let id = |k: &str| q.get(k).and_then(|x| x.parse::<usize>().ok()).filter(|&i| i < v.flat.nodes.len());
-            Ok(v.flat.urls(id("node"), &get("q"), id("scope"), &get("order"), num("offset", 0).max(0) as usize, num("limit", 300).clamp(1, 2000) as usize, id("focus")))
+            Ok(v.flat.urls(id("node"), &get("q"), id("scope"), &get("order"), num("offset", 0).max(0) as usize, num("limit", 300).clamp(1, 2000) as usize, id("focus"), get("archived") != "0"))
         }
         "/api/nav" => {
             let v = cached_view(&space, &c)?;
@@ -7651,7 +7776,7 @@ fn handle(space_root: &std::path::Path, mut stream: TcpStream) -> Result<()> {
         "/api/hits" => {
             let v = cached_view(&space, &c)?;
             let scope = q.get("scope").and_then(|x| x.parse::<usize>().ok()).filter(|&i| i < v.flat.nodes.len());
-            Ok(if get("q").is_empty() { json!({"total": 0, "counts": {}, "order": []}) } else { v.flat.hits_json(&get("q"), scope) })
+            Ok(if get("q").is_empty() { json!({"total": 0, "counts": {}, "order": []}) } else { v.flat.hits_json(&get("q"), scope, get("archived") != "0") })
         }
         "/api/fulltree" => {
             let body = cached_tree(&space, &c)?;
@@ -7781,7 +7906,7 @@ fn run_job(root: &std::path::Path, kind: &str) -> Result<String> {
 fn cached_tree(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::Arc<String>> {
     use std::sync::{Arc, Mutex};
     static CACHE: Mutex<Option<(String, Arc<String>)>> = Mutex::new(None);
-    let key = format!("{:?}|{:?}|active {}", space.latest_chrome(), std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok(), space::active_seconds());
+    let key = format!("{:?}|{:?}|active {}|{}", space.latest_chrome(), std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok(), space::active_seconds(), crate::full_version());
     let mut guard = CACHE.lock().unwrap();
     if let Some((k, v)) = guard.as_ref() {
         if *k == key {
@@ -8087,7 +8212,7 @@ nav button.on{color:var(--fg);background:var(--chip)}input,select{font:inherit;p
 .empty{color:var(--muted);padding:24px 16px}.menu{position:absolute;right:0;top:calc(100% + 6px);min-width:220px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:6px;z-index:9;box-shadow:0 6px 24px rgba(0,0,0,.18)}.menu[hidden]{display:none}.menu .mh{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin-top:6px}.menu button,.menu select{text-align:left}.dayh{position:sticky;top:0;background:var(--bg);font-weight:600;font-size:13px;padding:10px 0 4px;border-bottom:1px solid var(--line);z-index:1}a{color:var(--accent)}
 @media (max-width:760px){main{grid-template-columns:1fr;grid-template-rows:40% 60%}#list{border-right:0;border-bottom:1px solid var(--line)}}
 </style></head><body>
-<header><h1 id="name"><svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true" style="vertical-align:-5px;margin-right:6px"><circle cx="16" cy="16" r="16" fill="#2f6f5e"/><circle cx="16" cy="16" r="8.75" fill="none" stroke="#fff" stroke-width="3.5"/><circle cx="16" cy="16" r="3.5" fill="#fff"/></svg>ownurls</h1><nav><button id="tSpace" class="on" title="every url ever, last active first; the tree filters">Links</button><button id="tSearch" style="display:none">Search</button></nav>
+<header><h1 id="name" role="link" tabindex="0" style="cursor:pointer" title="home: all links"><svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true" style="vertical-align:-5px;margin-right:6px"><circle cx="16" cy="16" r="16" fill="#2f6f5e"/><circle cx="16" cy="16" r="8.75" fill="none" stroke="#fff" stroke-width="3.5"/><circle cx="16" cy="16" r="3.5" fill="#fff"/></svg>ownurls</h1><nav hidden><button id="tSpace" class="on">Links</button><button id="tSearch">Search</button></nav>
 <input id="q" placeholder="Search urls, titles, groups, folders…" autofocus>
 <span id="treeCtl"><select id="mode" title="Filter hides non-matching nodes; Find keeps the tree and steps through matches"><option value="filter">filter tree</option><option value="find">find in tree</option></select>
 <button class=b id="prevM" title="previous match">‹</button><span id="mpos" class=m></span><button class=b id="nextM" title="next match (Enter)">›</button></span>
@@ -8150,29 +8275,31 @@ async function momentDetail(id){const m=await api('/api/moment',{id});S.last=()=
  const nav=`<div class=pager>${m.prev?`<button class=b data-go=${m.prev}>← earlier</button>`:''}${m.next?`<button class=b data-go=${m.next}>later →</button>`:''}</div>`;
  $('#detail').innerHTML=`<h2 style="font-size:15px">${day(m.time)} · ${esc(m.title)}</h2><div class=m>${esc(m.type)} · ${esc(m.source)}${f?' · filtered by “'+esc(f)+'”':''}</div>${nav}${renderWindows(m.windows)}${nav}`;
  $('#detail').querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>momentDetail(+b.dataset.go));$('#detail').scrollTop=0}
-const ICON={current:'🟢',archived:'🗄️',others:'🗂️',page:'📄',profile:'👤',device:'🖥️',window:'🪟',group:'🏷️',nogroup:'▫️',tab:'📄',nav:'↳',saved_groups:'🗃️',saved_group:'🏷️',bookmarks:'⭐',folder:'📁',bookmark:'🔖',recently_closed:'↩️',closed:'🗑️',collections:'📚',collection:'📚',history:'🕘',hdevice:'🖥️',month:'🗓️',day:'📅',visit:'🕘',searchs:'🔎',search:'🔎',htabs:'🗂️',hwindow:'🪟',journeys:'🧭',journey:'🧭',downloads:'⬇️',download:'⬇️',shortcuts:'⌨️',shortcut:'⌨️',top_sites:'🏆',top_site:'🏆'};
+const ICON={internal:'⚙️',current:'🟢',archived:'🗄️',others:'🗂️',page:'📄',profile:'👤',device:'🖥️',window:'🪟',group:'🏷️',nogroup:'▫️',tab:'📄',nav:'↳',saved_groups:'🗃️',saved_group:'🏷️',bookmarks:'⭐',folder:'📁',bookmark:'🔖',recently_closed:'↩️',closed:'🗑️',collections:'📚',collection:'📚',history:'🕘',hdevice:'🖥️',month:'🗓️',day:'📅',visit:'🕘',searchs:'🔎',search:'🔎',htabs:'🗂️',hwindow:'🪟',journeys:'🧭',journey:'🧭',downloads:'⬇️',download:'⬇️',shortcuts:'⌨️',shortcut:'⌨️',top_sites:'🏆',top_site:'🏆'};
 const icon=n=>n.k==='device'&&/^(phone|tablet)/.test(n.m||'')?'📱':n.k==='saved_group'?(/· open/.test(n.m||'')?'🟢':'⚪'):(ICON[n.k]||'•');
-let T=null;const OPEN=new Set();let SEL=null;let SCOPE=null;let FI=0;let HIT=null;let HQ=null;let CUR=null;let LIMIT=300;let OFF=0;S.order='time';
+let T=null;const OPEN=new Set();let SEL=null;let SCOPE=null;let FI=0;let HIT=null;let HQ=null;let CUR=null;let LIMIT=300;let OFF=0;S.order='time';let ARCH=true;try{ARCH=localStorage.getItem('ownurls.archived')!=='0'}catch(e){}
 // The tree holds containers only; urls, histories and search hits come from the server.
 async function loadTree(){if(T)return T;$('#list').innerHTML='<div class=empty>Loading tree…</div>';const r=await api('/api/tree');const byId=new Map();
- const walk=(n,p,d)=>{n.p=p;n.d=d;byId.set(n.i,n);(n.c||[]).forEach(c=>walk(c,n,d+1))};r.roots.forEach(n=>walk(n,null,0));r.roots.forEach(n=>OPEN.add(n.i));T={roots:r.roots,byId,source:r.source};return T}
+ const walk=(n,p,d)=>{n.p=p;n.d=d;byId.set(n.i,n);(n.c||[]).forEach(c=>walk(c,n,d+1))};r.roots.forEach(n=>walk(n,null,0));r.roots.forEach(n=>OPEN.add(n.i));T={roots:r.roots,byId,source:r.source,links:r.links,links_now:r.links_now};return T}
 const pathOf=n=>{const a=[];for(let x=n;x;x=x.p)a.unshift(x.n);return a.join(' › ')};
 function mark(text,f){text=String(text??'');if(!f)return esc(text);const i=text.toLowerCase().indexOf(f);return i<0?esc(text):esc(text.slice(0,i))+'<mark>'+esc(text.slice(i,i+f.length))+'</mark>'+esc(text.slice(i+f.length))}
-async function getHits(f){const key=f+'|'+(SCOPE?SCOPE.i:'');if(HQ!==key){HIT=f?await api('/api/hits',{q:f,scope:SCOPE?SCOPE.i:''}):null;HQ=key}return HIT}
+async function getHits(f){const key=f+'|'+(SCOPE?SCOPE.i:'')+'|'+ARCH;if(HQ!==key){HIT=f?await api('/api/hits',{q:f,scope:SCOPE?SCOPE.i:'',archived:ARCH?1:0}):null;HQ=key}return HIT}
 async function spaceView(){await loadTree();S.last=spaceView;const f=filt();const find=$('#mode').value==='find';const h=await getHits(f);
  CUR=null;if(find&&h&&h.order.length){FI=Math.min(FI,h.order.length-1);const [leaf,box]=h.order[FI];CUR=leaf;const b=T.byId.get(box);for(let x=b;x;x=x.p){OPEN.add(x.i);OPEN.delete(-1-x.i)}SEL=b;OFF=0}
  $('#mpos').textContent=f&&h?(find?(h.order.length?`${FI+1}/${h.total}`:'0/0'):`${h.total} urls`):'';
  const scope=SCOPE?` <button class=chip id=scopeX title="search the whole space again">within: ${esc(SCOPE.n)} ✕</button>`:'';
  $('#chips').innerHTML=(f&&h?`<span class=m>${h.total} urls match${find?' · Enter / ‹ › step through them':''}</span>`:'')+scope;
+ $('#chips').insertAdjacentHTML('afterbegin',`<button class="chip${ARCH?' on':''}" id=archT title="Archived: pages from earlier captures that the newest no longer has (devices, bookmarks, saved groups, ...)">archived: ${ARCH?'on':'off'}</button> `);
+ $('#archT').onclick=()=>{ARCH=!ARCH;try{localStorage.setItem('ownurls.archived',ARCH?'1':'0')}catch(e){}HQ=null;OFF=0;CUR=null;if(SEL&&!ARCH){for(let x=SEL;x;x=x.p)if(x.k==='archived'){SEL=null;break}}spaceView()};
  const sx=$('#scopeX');if(sx)sx.onclick=()=>{SCOPE=null;FI=0;spaceView()};
  const counts=h?h.counts:null;const filtering=f&&!find;const out=[];
- const render=n=>{if(filtering&&!counts[n.i])return;const kids=(n.c||[]).filter(c=>!filtering||counts[c.i]);
-  const open=OPEN.has(n.i)||(filtering&&!OPEN.has(-1-n.i));const cnt=f&&counts?`${counts[n.i]||0}/${n.cnt}`:n.cnt;
+ const render=n=>{if(filtering&&!counts[n.i])return;if(!ARCH&&n.k==='archived')return;const kids=(n.c||[]).filter(c=>(!filtering||counts[c.i])&&(ARCH||c.k!=='archived'));
+  const open=OPEN.has(n.i)||(filtering&&!OPEN.has(-1-n.i));const total=ARCH?n.cnt:(n.now??n.cnt);const cnt=f&&counts?`${counts[n.i]||0}/${total}`:total;
   out.push(`<div class="tn${SEL===n?' sel':''}${SCOPE===n?' scope':''}" data-i=${n.i} title="${n.cnt} links in ${n.places||n.cnt} places" style="padding-left:${8+n.d*16}px"><span class=tg data-t=${n.i}>${kids.length?(open?'▾':'▸'):'&nbsp;'}</span>${icon(n)} ${mark(n.n,f)} <span class=m>${cnt} · ${esc(n.m||'')}</span></div>`);
   if(open)kids.forEach(render)};
  T.roots.forEach(render);
- const allCnt=T.roots.reduce((a,n)=>a+(f&&counts?(counts[n.i]||0):n.cnt),0);
- out.unshift(`<div class="tn${!SEL?' sel':''}" data-all=1 style="padding-left:8px" title="every profile and device: what the search covers when this is selected"><span class=tg>&nbsp;</span>🔗 All links <span class=m>${f&&counts?allCnt+' places match':''}</span></div>`);
+ const allCnt=f&&h?h.total+' places match':((ARCH?T.links:T.links_now)??'');
+ out.unshift(`<div class="tn${!SEL?' sel':''}" data-all=1 style="padding-left:8px" title="every profile and device of the space${SPACE?' “'+esc(SPACE)+'”':''}: what the search covers when this is selected"><span class=tg>&nbsp;</span>🔗 All links${SPACE?' · '+esc(SPACE):''} <span class=m>${allCnt}</span></div>`);
  $('#list').innerHTML=out.join('')||'<div class=empty>No matches.</div>';
  const all=$('#list').querySelector('[data-all]');if(all)all.onclick=()=>{SEL=null;SCOPE=null;OFF=0;CUR=null;spaceView()};
  $('#list').querySelectorAll('.tn[data-i]').forEach(el=>el.onclick=e=>{const n=T.byId.get(+el.dataset.i);
@@ -8184,7 +8311,7 @@ function urlRow(x,f){return `<div class="url${x.i===CUR?' cur':''}" data-i=${x.i
   <div class=u>${mark(x.u,f)}</div><div class=m>${esc(x.crumbs)}${x.places>1?` · in ${x.places} places`:''}</div>
   ${x.navs>1?`<details class=hd data-h=${x.i}><summary class=m>history · ${x.navs} entries${x.rec?` · ${x.rec} recovered from History`:''}</summary><div class=hist></div></details>`:''}</div>`}
 async function urlPanel(){const f=filt();const node=SEL;
- const r=await api('/api/urls',{node:node?node.i:'',q:f,scope:SCOPE?SCOPE.i:'',order:S.order,offset:OFF,limit:LIMIT,focus:CUR??''});
+ const r=await api('/api/urls',{node:node?node.i:'',q:f,scope:SCOPE?SCOPE.i:'',order:S.order,offset:OFF,limit:LIMIT,focus:CUR??'',archived:ARCH?1:0});
  if(r.error){$('#detail').innerHTML='<div class=empty>'+esc(r.error)+'</div>';return}OFF=r.offset;
  const page=r.total>LIMIT?`<div class=pctl><span class=m>${r.offset+1}–${Math.min(r.offset+LIMIT,r.total)} of ${r.total}</span>${r.offset?'<button class=chip id=pgP>← previous</button>':''}${r.offset+LIMIT<r.total?'<button class=chip id=pgN>next →</button>':''}</div>`:'';
  const head=`<div class=phead><div class=m>${node?esc(pathOf(node.p)):''}</div><h2 style="font-size:15px;margin:2px 0">${node?icon(node)+' '+esc(node.n):'All links'} <span class=m>${r.total} ${S.order==='time'?'links':'places'}${f?' matching “'+esc(f)+'”':''}</span></h2>
@@ -8258,7 +8385,10 @@ async function sourceDetail(id){const d=await api('/api/source',{id});
  <h3 style="font-size:13px">Mirrors: records identical to another source (first ${d.mirrors.length})</h3>${d.mirrors.map(x=>rec(x,true)).join('')||'<div class=m>none</div>'}
  <h3 style="font-size:13px">Bases with duplicates elsewhere (first ${d.bases.length})</h3>${d.bases.map(x=>rec(x,false)).join('')||'<div class=m>none</div>'}
  <h3 style="font-size:13px">Identical files (first ${d.files.length})</h3>${d.files.map(f=>`<div class=tab><div class=u>${esc(f.path)}</div><div class=m>${f.base_path===f.path?'':`<span class=mir>mirror of ${esc(f.base_path)}</span>`} · ${(f.size/1e3).toFixed(0)} kB · ${f.linked?'hard-linked':'marked'}</div></div>`).join('')||'<div class=m>none recorded; run <code>ownurls space gc --mark</code></div>'}`}
-api('/api/sources').then(r=>{$('#spaceName').textContent='space: '+(r.name||'');$('#name').title='space: '+(r.name||'');document.title='ownurls · '+(r.name||'')});render();
+let SPACE='';api('/api/sources').then(r=>{SPACE=r.name||'';if(S.view==='space'&&T)spaceView();$('#spaceName').textContent='space: '+(r.name||'');$('#name').title='space: '+(r.name||'');document.title='ownurls · '+(r.name||'')});render();
+// Home: all links, no search, nothing selected.
+const home=()=>{$('#q').value='';SEL=null;SCOPE=null;FI=0;OFF=0;CUR=null;HQ=null;HIT=null;tabs('space')};
+$('#name').onclick=home;$('#name').onkeydown=e=>{if(e.key==='Enter')home()};
 // Settings menu: opens on the cog, closes on a choice, outside click or Escape.
 $('#cog').onclick=e=>{e.stopPropagation();$('#menu').hidden=!$('#menu').hidden};
 document.addEventListener('click',e=>{if(!$('#menu').hidden&&!$('#menu').contains(e.target))$('#menu').hidden=true});

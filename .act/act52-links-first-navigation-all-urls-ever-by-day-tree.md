@@ -164,3 +164,39 @@ Next:
 - **Current / Archived for saved tab groups, bookmarks and the other nodes:** Archived means present in an
   earlier capture and deleted since. The items table already holds bookmarks and saved-group tabs from
   every import.
+
+## Round 3 (user, 2026-12-05, verbatim)
+
+> all should also have a counter and a reference to current space name can be made
+
+> also other pages ... shouldn't be in an archived section of one of the above?
+
+> the links button doenst make sense for now. Also pressing ownurls or logo goes home of course right?
+
+> recently closed probably shouldnt exist as a special section since now we have that archived subsection
+> in specific places? could be just a virtual node where we display again all from root but just the
+> archival subsection. but wouldn't be simpler to have a switch above. archive:on|off ?
+
+> then create an Internal section - so you're saying that the recently closed is a chrome section. so
+> Internal > Chrome Recently Closed
+
+Done:
+- The "All links" row shows the space name and its link count. The count follows the Archived switch:
+  58539 on, 41738 off.
+- Other pages went from 621 to 1 url:
+  - 614 were back/forward pages of tabs, now counted as places of their tab and listed in Links;
+  - the rest went into new Archived parts of their own section (bookmarks, saved groups, recently closed,
+    shortcuts, searches, downloads, top sites), from items of earlier captures.
+- The Links button is gone. The logo and name go home: all links, no search, nothing selected.
+- An **Archived: on / off** switch (default on, remembered in the browser). Archived parts stay in place in
+  the tree. Off hides them from the tree, the counts, the list and the search.
+- Chrome's own lists are grouped per profile under Internal: Chrome recently closed, searches typed,
+  omnibox shortcuts, top sites.
+- The tree cache key includes the program version, so a new build rebuilds tree.json. A stale cache had
+  hidden the first version of the archived sections.
+
+Rejected:
+- **A virtual "archived only" node replaying the whole tree:** the switch is simpler, and it keeps
+  archived pages where they belong.
+- **Removing Recently closed now:** it is Chrome's only source of exact close times. It moves to Internal,
+  and can go once the close time is a property of each link (next step above).
