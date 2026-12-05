@@ -248,3 +248,28 @@ Next:
   other places with ‹ ›.
 - **Position in the tab:** "page 3 of 10 in tab X". Name the concepts in the UI: link, tab, position,
   visit, journey.
+
+## Round 5: opened / active / closed (user, 2026-12-05, verbatim)
+
+> ce inseamna here ? ... daca inseamna first open we need a one word that show that start? - active -
+> closed ? and we sort on active normally that shouldn't be the closed moment (particularly when is bulk)
+>
+> pt urls closed you can show also closed at:
+
+> or detected by absence at a specific moment
+
+Done:
+- Three named times per link replace "here":
+  - **opened**: the first time seen anywhere;
+  - **active**: the last activity, which orders the list;
+  - **closed**: either exact (Chrome's recently closed, `c`) or **gone by** (absent from the next
+    capture, `cb`, computed for every archived device tab).
+- Closing is not activity. Archived closed tabs take their last navigation as their time, and the close
+  time moves to `c`, so a bulk close no longer moves links up.
+- A link open somewhere now (a Current place) shows no close time. A close older than the last activity
+  is hidden: the page was used again after it.
+- On the real space:
+  - ESBE: active 2026-12-03, opened 2026-11-08, open.
+  - Goodreads Silozul: opened 19:01, closed 19:02.
+  - Archived phone tabs: gone by the 2026-12-05 09:09 capture.
+- Test `a_link_shows_when_it_opened_and_closed_but_closing_is_not_activity`.

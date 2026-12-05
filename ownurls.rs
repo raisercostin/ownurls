@@ -6022,15 +6022,34 @@ fn device_node(name: String, meta: String, current: Vec<Value>, archived: Vec<Va
 /// `ext_like`), newest capture first, each url once, minus the urls of `current`.
 fn archived_nodes(c: &Connection, ext_like: &str, current: &[MWindow]) -> Result<Vec<Value>> {
     let now: std::collections::HashSet<&str> = current.iter().flat_map(|w| &w.tabs).map(|t| t.url.as_str()).collect();
-    let mut st = c.prepare("SELECT data FROM moments WHERE ext_id LIKE ?1 ORDER BY source_id DESC, time DESC")?;
+    // Chrome captures in time order: a tab last seen in capture X was closed before the next one.
+    let mut caps_st = c.prepare("SELECT id, imported_at FROM sources WHERE kind='chrome' ORDER BY id")?;
+    let caps: Vec<(String, Option<String>)> = caps_st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.filter_map(|r| r.ok()).collect();
+    let at = |id: &str| caps.iter().find(|(x, _)| x == id).and_then(|(_, t)| t.clone());
+    let next_after = |id: &str| caps.iter().find(|(x, _)| x.as_str() > id).and_then(|(_, t)| t.clone());
+    let mut st = c.prepare("SELECT source_id, data FROM moments WHERE ext_id LIKE ?1 ORDER BY source_id DESC, time DESC")?;
     let mut rows = st.query([ext_like])?;
     let mut once = std::collections::HashSet::new();
     let mut out = Vec::new();
+    let (mut source, mut newer): (String, Option<String>) = (String::new(), None);
     while let Some(r) = rows.next()? {
-        let ws: Vec<MWindow> = serde_json::from_str(&r.get::<_, String>(0)?).unwrap_or_default();
+        let src: String = r.get(0)?;
+        if src != source {
+            if !source.is_empty() {
+                newer = Some(source.clone());
+            }
+            source = src.clone();
+        }
+        // Gone by: the device's next newer capture, else the next capture of any kind.
+        let gone_by = newer.as_deref().and_then(at).or_else(|| next_after(&src));
+        let ws: Vec<MWindow> = serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default();
         for t in ws.iter().flat_map(|w| &w.tabs) {
             if !t.url.is_empty() && !now.contains(t.url.as_str()) && once.insert(t.url.clone()) {
-                out.push(tab_node(t, "tab"));
+                let mut v = tab_node(t, "tab");
+                if let Some(g) = &gone_by {
+                    v["cb"] = json!(g);
+                }
+                out.push(v);
             }
         }
     }
@@ -6143,8 +6162,9 @@ fn group_internal(roots: &mut [Value]) {
 /// tab), newest first, each url once.
 fn add_archived_sections(c: &Connection, roots: &mut [Value]) -> Result<()> {
     let kinds = ARCHIVED_SECTIONS.iter().map(|s| format!("'{}'", s.0)).collect::<Vec<_>>().join(",");
-    let mut st = c.prepare(&format!("SELECT kind, url, title, coalesce(time, last_seen) AS t, context FROM items WHERE source_kind='chrome' AND url != '' AND kind IN ({kinds}) ORDER BY t DESC"))?;
-    let rows: Vec<(String, String, Option<String>, Option<String>, Option<String>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.filter_map(|r| r.ok()).collect();
+    let mut st = c.prepare(&format!("SELECT kind, url, title, coalesce(time, last_seen) AS t, context, data FROM items WHERE source_kind='chrome' AND url != '' AND kind IN ({kinds}) ORDER BY t DESC"))?;
+    let rows: Vec<(String, String, Option<String>, Option<String>, Option<String>, Option<String>)> =
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.filter_map(|r| r.ok()).collect();
     for root in roots.iter_mut().filter(|r| r["m"].as_str().is_some_and(|m| m.starts_with("Chrome profile "))) {
         // Item contexts start with the profile's name: "Person 1 · recently closed tab".
         let prefix = format!("{} · ", root["n"].as_str().unwrap_or("").split(" · ").next().unwrap_or(""));
@@ -6161,8 +6181,19 @@ fn add_archived_sections(c: &Connection, roots: &mut [Value]) -> Result<()> {
             let mut once = std::collections::HashSet::new();
             let archived: Vec<Value> = rows
                 .iter()
-                .filter(|(k, u, _, _, ctx)| k == kind && ctx.as_deref().is_some_and(|x| x.starts_with(&prefix)) && !held.contains(u) && once.insert(u.clone()))
-                .map(|(_, u, t, time, _)| Value::Object(with(with(node(node_kind, t.clone().filter(|x| !x.is_empty()).unwrap_or(u.clone())), "u", json!(u)), "t", json!(time))))
+                .filter(|(k, u, _, _, ctx, _)| k == kind && ctx.as_deref().is_some_and(|x| x.starts_with(&prefix)) && !held.contains(u) && once.insert(u.clone()))
+                .map(|(k, u, t, time, _, data)| {
+                    let o = node(node_kind, t.clone().filter(|x| !x.is_empty()).unwrap_or(u.clone()));
+                    if k == "closed_tab" {
+                        // Closing is not activity: the place's time is its last navigation, the
+                        // item time (Chrome's closed_at) goes to `c`.
+                        let navs: Vec<MNav> = data.as_deref().and_then(|d| serde_json::from_str(d).ok()).unwrap_or_default();
+                        let last_nav = navs.iter().filter_map(|n| n.time.clone()).max();
+                        Value::Object(with(with(with(o, "u", json!(u)), "t", json!(last_nav)), "c", json!(time)))
+                    } else {
+                        Value::Object(with(with(o, "u", json!(u)), "t", json!(time)))
+                    }
+                })
                 .collect();
             if archived.is_empty() {
                 continue;
@@ -6307,7 +6338,11 @@ pub fn full_tree(space: &Space, c: &Connection) -> Result<Value> {
                                     ch.extend(&mut h);
                                 }
                                 let cur = h.iter().find(|n| n.current).or(h.last()).cloned().unwrap_or_default();
-                                tab_node(&MTab { url: cur.url, title: cur.title, history: h, ..Default::default() }, "tab")
+                                let mut v = tab_node(&MTab { url: cur.url, title: cur.title, history: h, ..Default::default() }, "tab");
+                                if let Some(cl) = t["closed_at"].as_str().or(Some(closed).filter(|x| !x.is_empty())) {
+                                    v["c"] = json!(cl);
+                                }
+                                v
                             })
                             .collect();
                         container("closed", format!("closed {} {}", e["kind"].as_str().unwrap_or(""), closed.get(..16).unwrap_or("").replace('T', " ")), format!("{} tabs", tab_nodes.len()), tab_nodes)
@@ -7335,6 +7370,11 @@ pub struct Node {
     pub archived: bool,
     /// The link's last active visit (History foreground time), when later than any place's time.
     pub a: Option<String>,
+    /// Closed here at (exact, Chrome's recently closed), or gone by (absent from the next capture).
+    pub c: Option<String>,
+    pub cb: Option<String>,
+    /// Inside a Current part: open in a device's newest capture.
+    pub current: bool,
     /// Identity of the path to this node (its ancestors' names): identical copies of the same place
     /// from different exports share it, so they count as one place.
     pub path: u64,
@@ -7428,6 +7468,7 @@ impl Flat {
         }
         let id = self.nodes.len();
         let archived = k == "archived" || parent.is_some_and(|p| self.nodes[p].archived);
+        let current = k == "current" || parent.is_some_and(|p| self.nodes[p].current);
         let one = usize::from(is_url(&k));
         let path = parent.map(|p| {
             use std::hash::{Hash, Hasher};
@@ -7435,7 +7476,7 @@ impl Flat {
             (self.nodes[p].path, &self.nodes[p].n).hash(&mut h);
             h.finish()
         });
-        self.nodes.push(Node { k: k.clone(), n, u: s("u"), t: s("t"), m: s("m"), parent, end: 0, kids: Vec::new(), cnt: one, links: one, links_now: if archived { 0 } else { one }, archived, a: s("a"), path: path.unwrap_or(0), q, profile });
+        self.nodes.push(Node { k: k.clone(), n, u: s("u"), t: s("t"), m: s("m"), parent, end: 0, kids: Vec::new(), cnt: one, links: one, links_now: if archived { 0 } else { one }, archived, a: s("a"), c: s("c"), cb: s("cb"), current, path: path.unwrap_or(0), q, profile });
         for c in v["c"].as_array().into_iter().flatten() {
             let cid = self.add(c, Some(id), profile);
             self.nodes[id].kids.push(cid);
@@ -7586,6 +7627,11 @@ impl Flat {
         let mut places: HashMap<&str, usize> = HashMap::new();
         let mut copies: HashMap<&str, usize> = HashMap::new();
         let mut active: HashMap<&str, &str> = HashMap::new();
+        // Per link: first seen, closed exactly, gone by, and whether it is open somewhere now.
+        let mut opened: HashMap<&str, &str> = HashMap::new();
+        let mut closed: HashMap<&str, &str> = HashMap::new();
+        let mut gone: HashMap<&str, &str> = HashMap::new();
+        let mut open_now: std::collections::HashSet<&str> = std::collections::HashSet::new();
         if order == "time" {
             let url = |i: usize| self.nodes[i].u.as_deref().unwrap_or("");
             let mut distinct = std::collections::HashSet::new();
@@ -7601,6 +7647,23 @@ impl Flat {
                     if t > *e {
                         *e = t;
                     }
+                }
+                if let Some(t) = n.t.as_deref() {
+                    let e = opened.entry(u).or_insert(t);
+                    if t < *e {
+                        *e = t;
+                    }
+                }
+                for (m, t) in [(&mut closed, n.c.as_deref()), (&mut gone, n.cb.as_deref())] {
+                    if let Some(t) = t {
+                        let e = m.entry(u).or_insert(t);
+                        if t > *e {
+                            *e = t;
+                        }
+                    }
+                }
+                if n.current && !n.archived {
+                    open_now.insert(u);
                 }
                 let key = |j: usize| (self.rank(j), std::cmp::Reverse(self.nodes[j].t.clone()), j);
                 match best.get(u) {
@@ -7635,7 +7698,13 @@ impl Flat {
                 let u = n.u.as_deref().unwrap_or("");
                 // Last active orders and labels the row; `pt` is this place's own time.
                 let t = active.get(u).map(|s| s.to_string()).or(n.t.clone());
+                let shut = !open_now.contains(u);
+                // A close before the last activity is not the link's close (it was used again later).
+                let last = active.get(u).copied().unwrap_or("");
+                let closed = closed.get(u).copied().filter(|c| *c >= last);
+                let gone = gone.get(u).copied().filter(|g| *g >= last);
                 json!({"i": i, "k": n.k, "n": n.n, "u": n.u, "t": t, "pt": n.t, "m": n.m, "crumbs": self.crumbs(i, node), "navs": navs, "rec": rec,
+                       "opened": opened.get(u), "closed": closed.filter(|_| shut), "gone_by": gone.filter(|_| shut && closed.is_none()), "open": !shut,
                        "profile": self.profiles.get(n.profile), "host": Self::host(n.u.as_deref().unwrap_or("")),
                        "places": places.get(u).copied().unwrap_or(1), "copies": copies.get(u).copied().unwrap_or(1)})
             })
@@ -7702,6 +7771,29 @@ mod tests {
         assert_eq!(rows[1]["places"], 1, "the same collection from two exports is one place");
         assert_eq!(rows[1]["copies"], 2, "and two copies");
         assert_eq!(rows[0]["places"], 3);
+    }
+
+    #[test]
+    fn a_link_shows_when_it_opened_and_closed_but_closing_is_not_activity() {
+        let tree = json!({"roots": [{"k": "profile", "n": "P", "c": [
+            {"k": "device", "n": "This computer", "c": [
+                {"k": "current", "n": "Current", "c": [{"k": "tab", "n": "open", "u": "https://open.example/", "t": "2026-12-01T00:00:00Z", "cb": "2026-12-02T00:00:00Z"}]},
+                {"k": "archived", "n": "Archived", "c": [
+                    {"k": "tab", "n": "gone", "u": "https://gone.example/", "t": "2026-11-20T00:00:00Z", "cb": "2026-11-28T00:00:00Z"},
+                    {"k": "tab", "n": "open before", "u": "https://open.example/", "t": "2026-11-01T00:00:00Z", "cb": "2026-11-05T00:00:00Z"}]}]},
+            {"k": "internal", "n": "Internal", "c": [{"k": "recently_closed", "n": "Chrome recently closed", "c": [
+                {"k": "tab", "n": "bulk closed", "u": "https://bulk.example/", "t": "2026-10-01T00:00:00Z", "c": "2026-12-04T19:00:00Z"}]}]}]}]});
+        let f = Flat::from_tree(&tree);
+        let r = f.urls(None, "", None, "time", 0, 10, None, true);
+        let rows = r["rows"].as_array().unwrap();
+        let by = |n: &str| rows.iter().find(|x| x["u"].as_str().unwrap().contains(n)).unwrap().clone();
+        assert_eq!(rows.last().unwrap()["u"], "https://bulk.example/", "a bulk close does not move a link up");
+        let b = by("bulk");
+        assert_eq!((b["closed"].as_str(), b["opened"].as_str()), (Some("2026-12-04T19:00:00Z"), Some("2026-10-01T00:00:00Z")));
+        let g = by("gone");
+        assert_eq!((g["gone_by"].as_str(), g["closed"].as_str()), (Some("2026-11-28T00:00:00Z"), None));
+        let o = by("open.example");
+        assert_eq!((o["open"].as_bool(), o["gone_by"].as_str(), o["opened"].as_str()), (Some(true), None, Some("2026-11-01T00:00:00Z")), "open now: no close time; opened = first seen anywhere");
     }
 
     #[test]
@@ -8405,8 +8497,8 @@ async function spaceView(){await loadTree();S.last=spaceView;const f=filt();cons
   SEL=n;OFF=0;CUR=null;$('#list').querySelectorAll('.tn.sel').forEach(x=>x.classList.remove('sel'));el.classList.add('sel');urlPanel()});
  await urlPanel();if(CUR&&SEL){const el=$('#list').querySelector(`[data-i="${SEL.i}"]`);if(el)el.scrollIntoView({block:'nearest'})}}
 function histHtml(list,f){return list.map(c=>`<div class="${c.m==='current'?'cur':''}">${day(c.t)} <a href="${esc(c.u)}" target=_blank rel=noopener>${mark(c.n||c.u,f)}</a>${c.m&&c.m!=='current'?` <span class=m>· ${esc(c.m)}</span>`:''}</div>`).join('')}
-function urlRow(x,f){return `<div class="url${x.i===CUR?' cur':''}" data-i=${x.i}><img class=fav loading=lazy alt="" src="/api/icon?${new URLSearchParams({profile:x.profile||'',url:x.u||''})}" onerror="this.style.visibility='hidden'"><button class=tgt data-u="${esc(x.u)}" data-p="${esc(x.profile||'')}" title="focus in Chrome if open, else open it in profile ${esc(x.profile||'')}">🎯</button>${icon(x)} <a href="${esc(x.u)}" target=_blank rel=noopener>${mark(x.n||x.u,f)}</a>${x.m?` <span class=m>${esc(x.m)}</span>`:''}${x.t?` <span class=m>${day(x.t)}</span>`:''}
-  <div class=u>${mark(x.u,f)}</div><div class=m>${esc(x.crumbs)}${x.pt&&x.pt!==x.t?` · here ${day(x.pt)}`:''}${x.places>1?` · in ${x.places} places`:''}${(x.copies||1)>(x.places||1)?` · ${x.copies} copies`:''}</div>
+function urlRow(x,f){return `<div class="url${x.i===CUR?' cur':''}" data-i=${x.i}><img class=fav loading=lazy alt="" src="/api/icon?${new URLSearchParams({profile:x.profile||'',url:x.u||''})}" onerror="this.style.visibility='hidden'"><button class=tgt data-u="${esc(x.u)}" data-p="${esc(x.profile||'')}" title="focus in Chrome if open, else open it in profile ${esc(x.profile||'')}">🎯</button>${icon(x)} <a href="${esc(x.u)}" target=_blank rel=noopener>${mark(x.n||x.u,f)}</a>${x.m?` <span class=m>${esc(x.m)}</span>`:''}${x.t?` <span class=m title="last active: opened, switched to, or in front for a few seconds">active ${day(x.t)}</span>`:''}
+  <div class=u>${mark(x.u,f)}</div><div class=m>${esc(x.crumbs)}${x.opened&&x.opened!==x.t?` · opened ${day(x.opened)}`:''}${x.closed?` · closed ${day(x.closed)}`:x.gone_by?` · <span title="absent from the capture of that time">gone by ${day(x.gone_by)}</span>`:''}${x.places>1?` · in ${x.places} places`:''}${(x.copies||1)>(x.places||1)?` · ${x.copies} copies`:''}</div>
   ${x.navs>1?`<details class=hd data-h=${x.i}><summary class=m>history · ${x.navs} entries${x.rec?` · ${x.rec} recovered from History`:''}</summary><div class=hist></div></details>`:''}</div>`}
 async function urlPanel(){const f=filt();const node=SEL;
  const r=await api('/api/urls',{node:node?node.i:'',q:f,scope:SCOPE?SCOPE.i:'',order:S.order,offset:OFF,limit:LIMIT,focus:CUR??'',archived:ARCH?1:0});
