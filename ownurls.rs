@@ -3864,6 +3864,9 @@ pub struct MTab {
     pub group: Option<String>,
     pub pinned: bool,
     pub active: bool,
+    /// When the user last switched to the tab (Chrome session files), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active: Option<String>,
     /// Back/forward list when the source has it (Chrome); `current` marks the shown entry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<MNav>,
@@ -4150,6 +4153,7 @@ fn sb_windows(ws: &[SbWindow]) -> Vec<MWindow> {
                         group,
                         pinned: t.pinned.unwrap_or(false),
                         active: t.active.unwrap_or(false),
+                        last_active: None,
                         history: Vec::new(),
                     }
                 })
@@ -4860,7 +4864,8 @@ pub fn chrome_session_windows(sess: &Value, chains: Option<&HistoryChains>) -> (
                     latest = Some(la.to_string());
                 }
             }
-            tabs.push(MTab { url: cur.url, title: cur.title, group: t["group"].as_str().map(str::to_string), pinned: t["pinned"].as_bool().unwrap_or(false), active: selected == Some(ti as i64), history });
+            let last_active = t["last_active_time"].as_str().map(str::to_string);
+            tabs.push(MTab { url: cur.url, title: cur.title, group: t["group"].as_str().map(str::to_string), pinned: t["pinned"].as_bool().unwrap_or(false), active: selected == Some(ti as i64), last_active, history });
         }
         let name = w["user_title"].as_str().filter(|t| !t.is_empty()).map(str::to_string);
         windows.push(MWindow { id: w["id"].to_string(), name, state: None, groups, tabs });
@@ -4905,7 +4910,7 @@ fn sync_tab(t: &Value, chains: Option<&HistoryChains>) -> MTab {
         ch.extend(&mut history);
     }
     let c = history.iter().find(|n| n.current).or(history.last()).cloned().unwrap_or_default();
-    MTab { url: c.url, title: c.title, group: None, pinned: t["5"].as_u64() == Some(1), active: false, history }
+    MTab { url: c.url, title: c.title, group: None, pinned: t["5"].as_u64() == Some(1), active: false, last_active: None, history }
 }
 
 /// Other devices from the profile's synced `sessions` entries (SessionSpecifics, decoded schema-less):
@@ -5903,7 +5908,11 @@ fn with(mut o: serde_json::Map<String, Value>, key: &str, v: Value) -> serde_jso
 
 fn tab_node(t: &MTab, kind: &str) -> Value {
     let mut o = with(with(node(kind, if t.title.is_empty() { t.url.clone() } else { t.title.clone() }), "u", json!(t.url)), "m", json!([t.pinned.then_some("pinned"), t.active.then_some("active")].into_iter().flatten().collect::<Vec<_>>().join(" ")));
-    let last = t.history.iter().find(|n| n.current).and_then(|n| n.time.clone());
+    let nav = t.history.iter().find(|n| n.current).and_then(|n| n.time.clone());
+    let last = match (nav, t.last_active.clone()) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
     o = with(o, "t", json!(last));
     if t.history.len() > 1 {
         let navs: Vec<Value> = t
@@ -5995,6 +6004,103 @@ fn bookmark_nodes(n: &Value) -> Value {
 }
 
 /// The whole space as one tree, for browsing and searching in the UI.
+/// A device node: Current (its newest capture) and Archived (pages from its earlier captures that are
+/// not in the newest). Either part is left out when empty.
+fn device_node(name: String, meta: String, current: Vec<Value>, archived: Vec<Value>) -> Value {
+    let mut parts = Vec::new();
+    if !current.is_empty() {
+        parts.push(container("current", "Current", format!("newest capture · {meta}"), current));
+    }
+    if !archived.is_empty() {
+        let n = archived.len();
+        parts.push(container("archived", "Archived", format!("{n} pages from earlier captures, not in the newest"), archived));
+    }
+    container("device", name, meta, parts)
+}
+
+/// The Archived part of a device: every page of its captures (snapshots whose ext_id matches
+/// `ext_like`), newest capture first, each url once, minus the urls of `current`.
+fn archived_nodes(c: &Connection, ext_like: &str, current: &[MWindow]) -> Result<Vec<Value>> {
+    let now: std::collections::HashSet<&str> = current.iter().flat_map(|w| &w.tabs).map(|t| t.url.as_str()).collect();
+    let mut st = c.prepare("SELECT data FROM moments WHERE ext_id LIKE ?1 ORDER BY source_id DESC, time DESC")?;
+    let mut rows = st.query([ext_like])?;
+    let mut once = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let ws: Vec<MWindow> = serde_json::from_str(&r.get::<_, String>(0)?).unwrap_or_default();
+        for t in ws.iter().flat_map(|w| &w.tabs) {
+            if !t.url.is_empty() && !now.contains(t.url.as_str()) && once.insert(t.url.clone()) {
+                out.push(tab_node(t, "tab"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Synced devices that appear only in earlier captures of a profile: (device tag, name).
+fn earlier_devices(c: &Connection, dir: &str, now: &std::collections::HashSet<String>) -> Result<Vec<(String, String)>> {
+    let mut st = c.prepare("SELECT ext_id, title FROM moments WHERE type='chrome-synced-device' AND ext_id LIKE ?1 ORDER BY source_id DESC")?;
+    let rows: Vec<(String, String)> = st.query_map([format!("chrome-sync:{dir}:%")], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (ext, title) in rows {
+        let Some(tag) = ext.split(':').nth(2) else { continue };
+        if now.contains(tag) || out.iter().any(|(t, _)| t == tag) {
+            continue;
+        }
+        // "Person 1 · Oneplus Phone: 1 windows, 4975 tabs" -> "Oneplus Phone"
+        let head = title.rsplit_once(": ").map(|(h, _)| h).unwrap_or(&title);
+        let name = head.split_once(" · ").map(|(_, n)| n).unwrap_or(head);
+        out.push((tag.to_string(), name.to_string()));
+    }
+    Ok(out)
+}
+
+/// Urls of the url nodes in a tree.
+fn tree_urls<'a>(v: &'a Value, out: &mut std::collections::HashSet<&'a str>) {
+    if let (Some(k), Some(u)) = (v["k"].as_str(), v["u"].as_str()) {
+        if crate::treeview::URL_KINDS.contains(&k) {
+            out.insert(u);
+        }
+    }
+    for c in v["c"].as_array().into_iter().flatten() {
+        tree_urls(c, out);
+    }
+}
+
+/// Seconds a page must stay in front to count as active: `active_seconds` in the user config, 5 by
+/// default. Loading alone doesn't count: Chrome adds foreground time only while a tab is visible.
+pub fn active_seconds() -> f64 {
+    crate::default_space::config()["active_seconds"].as_f64().filter(|s| *s >= 0.0).unwrap_or(5.0)
+}
+
+/// When each url was last active: a visit that stayed in the foreground at least `active_seconds`
+/// (Chrome's context annotations, kept for recent visits), at the end of that time.
+fn active_from_visits(c: &Connection) -> Result<HashMap<String, String>> {
+    let min_ms = (active_seconds() * 1000.0) as i64;
+    let mut st = c.prepare("SELECT url, max(time + foreground_ms * 1000) FROM visits WHERE foreground_ms >= ?1 AND foreground_ms > 0 GROUP BY url")?;
+    let rows = st.query_map([min_ms], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    Ok(rows.filter_map(|r| r.ok()).filter_map(|(u, t)| Some((u, crate::time::webkit_micros_to_iso(t)?))).collect())
+}
+
+/// Url nodes get the latest of their own time (navigation or last switched to) and their last
+/// active visit, so "last active" orders the Links list.
+fn apply_active(v: &mut Value, active: &HashMap<String, String>) {
+    if let (Some(k), Some(u)) = (v["k"].as_str(), v["u"].as_str()) {
+        if crate::treeview::URL_KINDS.contains(&k) {
+            if let Some(a) = active.get(u) {
+                if v["t"].as_str().is_none_or(|t| t < a.as_str()) {
+                    v["t"] = json!(a);
+                }
+            }
+        }
+    }
+    if let Some(kids) = v.get_mut("c").and_then(Value::as_array_mut) {
+        for c in kids {
+            apply_active(c, active);
+        }
+    }
+}
+
 pub fn full_tree(space: &Space, c: &Connection) -> Result<Value> {
     let started = std::time::Instant::now();
     let mut lap = std::time::Instant::now();
@@ -6033,12 +6139,20 @@ pub fn full_tree(space: &Space, c: &Connection) -> Result<Value> {
                 let label = |g: &MGroup| if saved_of.contains_key(&g.id) { " · open, saved".to_string() } else { " · open".to_string() };
                 let meta = format!("{} windows · {} tabs · {} · {}", ws.len(), count_tabs(&ws), latest.map(|t| t[..16].replace('T', " ")).unwrap_or_default(), file);
                 let local = if host.is_empty() { "This computer".to_string() } else { format!("This computer · {host}") };
-                kids.push(container("device", local, meta, windows_nodes(&ws, label)));
+                let archived = archived_nodes(c, &format!("chrome:{dir}:%"), &ws)?;
+                kids.push(device_node(local, meta, windows_nodes(&ws, label), archived));
             }
+            let mut tags_now = std::collections::HashSet::new();
             for d in sync_devices(&pdir, chains.as_ref()) {
                 let meta = format!("{} · synced · {} windows · {} tabs · {}", d.device_type, d.windows.len(), count_tabs(&d.windows), d.modified.clone().unwrap_or_default().get(..16).unwrap_or("").replace('T', " "));
                 let name = if !host.is_empty() && d.name.eq_ignore_ascii_case(&host) { format!("{} · this computer as stored in Google Sync (last updated {})", d.name, d.modified.clone().unwrap_or_default().get(..10).unwrap_or("?")) } else { d.name.clone() };
-                kids.push(container("device", name, meta, windows_nodes(&d.windows, |_| String::new())));
+                let archived = archived_nodes(c, &format!("chrome-sync:{dir}:{}:%", d.tag), &d.windows)?;
+                tags_now.insert(d.tag.clone());
+                kids.push(device_node(name, meta, windows_nodes(&d.windows, |_| String::new()), archived));
+            }
+            for (tag, name) in earlier_devices(c, &dir, &tags_now)? {
+                let archived = archived_nodes(c, &format!("chrome-sync:{dir}:{tag}:%"), &[])?;
+                kids.push(device_node(name, "synced · only in earlier captures".into(), Vec::new(), archived));
             }
             if let Some(sg) = read_json(&pdir.join("saved_tab_groups.json")) {
                 let dev_names: HashMap<String, String> = sync_devices(&pdir, None)
@@ -6162,7 +6276,18 @@ pub fn full_tree(space: &Space, c: &Connection) -> Result<Value> {
         c.query_row("SELECT time, data FROM moments WHERE source_kind='session-buddy' AND type LIKE 'snapshot-%' ORDER BY time DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     if let Some((time, data)) = latest {
         let ws: Vec<MWindow> = serde_json::from_str(&data)?;
-        let mut kids = vec![container("device", format!("Latest snapshot {}", time.clone().unwrap_or_default().get(..16).unwrap_or("").replace('T', " ")), format!("{} windows · {} tabs", ws.len(), count_tabs(&ws)), windows_nodes(&ws, |_| String::new()))];
+        // Archived: pages last seen in an earlier Session Buddy snapshot (the per-url summary), minus
+        // the latest snapshot's pages; pages seen later in Chrome are under the Chrome devices.
+        let now: std::collections::HashSet<&str> = ws.iter().flat_map(|w| &w.tabs).map(|t| t.url.as_str()).collect();
+        let mut st = c.prepare("SELECT i.url, i.title, i.last_seen FROM items i JOIN moments m ON m.id = i.moment_id WHERE i.kind='seen' AND m.source_kind='session-buddy' ORDER BY i.last_seen DESC")?;
+        let archived: Vec<Value> = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get::<_, Option<String>>(2)?)))?
+            .filter_map(|r| r.ok())
+            .filter(|(u, _, _)| !now.contains(u.as_str()))
+            .map(|(u, title, t)| Value::Object(with(with(node("tab", if title.is_empty() { u.clone() } else { title }), "u", json!(u)), "t", json!(t))))
+            .collect();
+        let latest_at = time.clone().unwrap_or_default().get(..16).unwrap_or("").replace('T', " ");
+        let mut kids = vec![device_node(format!("Snapshots · latest {latest_at}"), format!("{} windows · {} tabs", ws.len(), count_tabs(&ws)), windows_nodes(&ws, |_| String::new()), archived)];
         let mut st = c.prepare("SELECT time, title, data FROM moments WHERE type='collection' ORDER BY time DESC")?;
         let cols: Vec<Value> = st
             .query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
@@ -6177,6 +6302,30 @@ pub fn full_tree(space: &Space, c: &Connection) -> Result<Value> {
         roots.push(container("profile", "Session Buddy", "backups".into(), kids));
     }
     timing("session buddy");
+    // Every url ever is somewhere in the tree: what the nodes above don't hold (bookmarks deleted
+    // since, older closed tabs, ...) goes under "Other pages", newest first.
+    let others: Vec<Value> = {
+        let mut held = std::collections::HashSet::new();
+        for r in &roots {
+            tree_urls(r, &mut held);
+        }
+        let mut st = c.prepare("SELECT url, max(coalesce(last_seen, time)) AS t, title FROM items WHERE url != '' GROUP BY url ORDER BY t DESC")?;
+        let rows: Vec<(String, Option<String>, Option<String>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.filter_map(|r| r.ok()).collect();
+        rows.into_iter()
+            .filter(|(u, _, _)| !held.contains(u.as_str()))
+            .map(|(u, t, title)| Value::Object(with(with(node("page", title.filter(|x| !x.is_empty()).unwrap_or(u.clone())), "u", json!(u)), "t", json!(t))))
+            .collect()
+    };
+    if !others.is_empty() {
+        let n = others.len();
+        roots.push(container("others", "Other pages", format!("{n} urls from earlier captures not placed above (deleted bookmarks, older closed tabs, ...)"), others));
+    }
+    timing("other pages");
+    let active = active_from_visits(c)?;
+    for r in &mut roots {
+        apply_active(r, &active);
+    }
+    timing("last active");
     eprintln!("ownurls: tree built in {:.2}s", started.elapsed().as_secs_f64());
     Ok(json!({"source": space.latest_chrome().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()), "roots": roots}))
 }
@@ -7076,7 +7225,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// Leaf kinds shown as urls in the right panel; `nav` entries are their history.
-pub const URL_KINDS: [&str; 7] = ["tab", "bookmark", "visit", "search", "download", "shortcut", "top_site"];
+pub const URL_KINDS: [&str; 8] = ["tab", "bookmark", "visit", "search", "download", "shortcut", "top_site", "page"];
 
 pub struct Node {
     pub k: String,
@@ -7227,6 +7376,15 @@ impl Flat {
             "host" => list.sort_by_key(|&i| (Self::host(self.nodes[i].u.as_deref().unwrap_or("")), i)),
             _ => {}
         }
+        // Last active first lists each url once (its most recent place), with the number of places.
+        let mut places: HashMap<&str, usize> = HashMap::new();
+        if order == "time" {
+            for &i in &list {
+                *places.entry(self.nodes[i].u.as_deref().unwrap_or("")).or_default() += 1;
+            }
+            let mut once = std::collections::HashSet::new();
+            list.retain(|&i| once.insert(self.nodes[i].u.as_deref().unwrap_or("")));
+        }
         let mut hosts: Vec<(String, usize)> = Vec::new();
         if order == "host" {
             for &i in &list {
@@ -7247,7 +7405,8 @@ impl Flat {
                 let navs = n.kids.len();
                 let rec = n.kids.iter().filter(|&&c| self.nodes[c].m.as_deref() == Some("from History")).count();
                 json!({"i": i, "k": n.k, "n": n.n, "u": n.u, "t": n.t, "m": n.m, "crumbs": self.crumbs(i, node), "navs": navs, "rec": rec,
-                       "profile": self.profiles.get(n.profile), "host": Self::host(n.u.as_deref().unwrap_or(""))})
+                       "profile": self.profiles.get(n.profile), "host": Self::host(n.u.as_deref().unwrap_or("")),
+                       "places": places.get(n.u.as_deref().unwrap_or("")).copied().unwrap_or(1)})
             })
             .collect();
         json!({"total": list.len(), "offset": offset, "rows": rows, "hosts": hosts})
@@ -7281,6 +7440,7 @@ mod tests {
         assert_eq!(f.hits("old.ro", None).len(), 1);
         let r = f.urls(None, "", None, "time", 0, 10, None);
         assert_eq!(r["rows"][0]["n"], "B");
+        assert_eq!(r["rows"][0]["places"], 1);
         assert_eq!(r["rows"][1]["rec"], 1);
         assert_eq!(r["rows"][1]["profile"], "Default");
         assert_eq!(r["rows"][1]["crumbs"], "P › Main › work");
@@ -7290,6 +7450,21 @@ mod tests {
         assert_eq!(f.nav(a).as_array().unwrap().len(), 2);
         let p = f.urls(None, "", None, "tree", 0, 1, Some(a + 3));
         assert_eq!(p["offset"], 1, "focus selects the page that holds the url");
+    }
+
+    #[test]
+    fn last_active_lists_each_url_once_with_its_places() {
+        let tree = json!({"roots": [{"k": "profile", "n": "P", "c": [
+            {"k": "current", "n": "Current", "c": [{"k": "tab", "n": "A now", "u": "https://a.example/", "t": "2026-12-05T10:00:00Z"}]},
+            {"k": "archived", "n": "Archived", "c": [{"k": "tab", "n": "A before", "u": "https://a.example/", "t": "2026-11-01T10:00:00Z"},
+                                                     {"k": "tab", "n": "B", "u": "https://b.example/", "t": "2026-11-20T10:00:00Z"}]},
+            {"k": "others", "n": "Other pages", "c": [{"k": "page", "n": "C", "u": "https://c.example/", "t": "2025-01-01T00:00:00Z"}]}]}]});
+        let f = Flat::from_tree(&tree);
+        let r = f.urls(None, "", None, "time", 0, 10, None);
+        let names: Vec<&str> = r["rows"].as_array().unwrap().iter().map(|x| x["n"].as_str().unwrap()).collect();
+        assert_eq!(names, ["A now", "B", "C"], "newest place of each url, newest first");
+        assert_eq!((r["total"].as_u64(), r["rows"][0]["places"].as_u64()), (Some(3), Some(2)));
+        assert_eq!(f.urls(None, "", None, "tree", 0, 10, None)["total"], 4, "tree order keeps every place");
     }
 }
 }
@@ -7569,7 +7744,7 @@ fn run_job(root: &std::path::Path, kind: &str) -> Result<String> {
 fn cached_tree(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::Arc<String>> {
     use std::sync::{Arc, Mutex};
     static CACHE: Mutex<Option<(String, Arc<String>)>> = Mutex::new(None);
-    let key = format!("{:?}|{:?}", space.latest_chrome(), std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok());
+    let key = format!("{:?}|{:?}|active {}", space.latest_chrome(), std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok(), space::active_seconds());
     let mut guard = CACHE.lock().unwrap();
     if let Some((k, v)) = guard.as_ref() {
         if *k == key {
@@ -7653,7 +7828,7 @@ fn cached_report(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::A
 fn cached_view(space: &Space, c: &rusqlite::Connection) -> Result<std::sync::Arc<View>> {
     use std::sync::{Arc, Mutex};
     static VIEW: Mutex<Option<(String, Arc<View>)>> = Mutex::new(None);
-    let key = format!("{:?}|{:?}|{}", space.latest_chrome(), std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok(), generation());
+    let key = format!("{:?}|{:?}|{}|active {}", space.latest_chrome(), std::fs::metadata(space.index_path()).and_then(|m| m.modified()).ok(), generation(), space::active_seconds());
     let mut guard = VIEW.lock().unwrap();
     if let Some((k, v)) = guard.as_ref() {
         if *k == key {
@@ -7872,10 +8047,10 @@ nav button.on{color:var(--fg);background:var(--chip)}input,select{font:inherit;p
 .tn.scope{outline:1px dashed var(--accent)}#treeCtl{display:flex;gap:4px;align-items:center}
 .tn{padding:3px 12px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tn:hover,.tn.sel{background:var(--hover)}.tg{display:inline-block;width:16px;color:var(--muted)}mark{background:#f5d76e;color:inherit;border-radius:2px}.tab.cur{font-weight:600}
 .pager{display:flex;gap:8px;padding:10px 16px}button.b{font:inherit;padding:5px 10px;border:1px solid var(--line);background:var(--bg);color:var(--fg);border-radius:6px;cursor:pointer}
-.empty{color:var(--muted);padding:24px 16px}a{color:var(--accent)}
+.empty{color:var(--muted);padding:24px 16px}.dayh{position:sticky;top:0;background:var(--bg);font-weight:600;font-size:13px;padding:10px 0 4px;border-bottom:1px solid var(--line);z-index:1}a{color:var(--accent)}
 @media (max-width:760px){main{grid-template-columns:1fr;grid-template-rows:40% 60%}#list{border-right:0;border-bottom:1px solid var(--line)}}
 </style></head><body>
-<header><h1 id="name">ownurls</h1><nav><button id="tSpace" class="on">Space</button><button id="tSearch">Search</button><button id="tMoments">Moments</button><button id="tSources">Sources<span id="nSources" class="m"></span></button></nav>
+<header><h1 id="name">ownurls</h1><nav><button id="tSpace" class="on" title="every url ever, last active first; the tree filters">Links</button><button id="tSearch" style="display:none">Search</button><span class="m" style="margin-left:10px">raw data:</span><button id="tMoments" title="every capture of what was open, as captured">Snapshots</button><button id="tSources" title="the imports the space holds byte for byte">Captures<span id="nSources" class="m"></span></button></nav>
 <input id="q" placeholder="Search urls, titles, groups, folders…" autofocus>
 <span id="treeCtl"><select id="mode" title="Filter hides non-matching nodes; Find keeps the tree and steps through matches"><option value="filter">filter tree</option><option value="find">find in tree</option></select>
 <button class=b id="prevM" title="previous match">‹</button><span id="mpos" class=m></span><button class=b id="nextM" title="next match (Enter)">›</button></span>
@@ -7893,7 +8068,7 @@ const api=async(p,o={})=>{const u=new URL(p,location);for(const[k,v]of Object.en
 const S={view:'space',kind:'',offset:0,mtype:''};const day=t=>t?t.replace('T',' ').slice(0,16):'';
 function tabs(v){$('#treeCtl').style.display=v==='space'?'':'none';for(const b of ['Space','Search','Moments','Sources'])$('#t'+b).classList.toggle('on',v===b.toLowerCase());S.view=v;S.offset=0;render()}
 $('#tSpace').onclick=()=>tabs('space');$('#tSearch').onclick=()=>tabs('search');$('#tMoments').onclick=()=>tabs('moments');$('#tSources').onclick=()=>tabs('sources');
-let timer;$('#q').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>{S.offset=0;if(S.view==='space'){FI=0;OFF=0;return spaceView()}if(S.view!=='search')tabs('search');else render()},180)};
+let timer;$('#q').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>{S.offset=0;FI=0;OFF=0;if(S.view!=='space')return tabs('space');spaceView()},180)};
 $('#src').onchange=$('#sort').onchange=()=>{S.offset=0;render()};
 async function render(){if(S.view==='space')return spaceView();if(S.view==='search')return search();if(S.view==='moments')return momentsList();return sourcesView()}
 async function search(){const r=await api('/api/search',{q:$('#q').value,kind:S.kind,source:$('#src').value,sort:$('#sort').value,offset:S.offset,limit:50});
@@ -7929,9 +8104,9 @@ async function momentDetail(id){const m=await api('/api/moment',{id});S.last=()=
  const nav=`<div class=pager>${m.prev?`<button class=b data-go=${m.prev}>← earlier</button>`:''}${m.next?`<button class=b data-go=${m.next}>later →</button>`:''}</div>`;
  $('#detail').innerHTML=`<h2 style="font-size:15px">${day(m.time)} · ${esc(m.title)}</h2><div class=m>${esc(m.type)} · ${esc(m.source)}${f?' · filtered by “'+esc(f)+'”':''}</div>${nav}${renderWindows(m.windows)}${nav}`;
  $('#detail').querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>momentDetail(+b.dataset.go));$('#detail').scrollTop=0}
-const ICON={profile:'👤',device:'🖥️',window:'🪟',group:'🏷️',nogroup:'▫️',tab:'📄',nav:'↳',saved_groups:'🗃️',saved_group:'🏷️',bookmarks:'⭐',folder:'📁',bookmark:'🔖',recently_closed:'↩️',closed:'🗑️',collections:'📚',collection:'📚',history:'🕘',hdevice:'🖥️',month:'🗓️',day:'📅',visit:'🕘',searchs:'🔎',search:'🔎',htabs:'🗂️',hwindow:'🪟',journeys:'🧭',journey:'🧭',downloads:'⬇️',download:'⬇️',shortcuts:'⌨️',shortcut:'⌨️',top_sites:'🏆',top_site:'🏆'};
+const ICON={current:'🟢',archived:'🗄️',others:'🗂️',page:'📄',profile:'👤',device:'🖥️',window:'🪟',group:'🏷️',nogroup:'▫️',tab:'📄',nav:'↳',saved_groups:'🗃️',saved_group:'🏷️',bookmarks:'⭐',folder:'📁',bookmark:'🔖',recently_closed:'↩️',closed:'🗑️',collections:'📚',collection:'📚',history:'🕘',hdevice:'🖥️',month:'🗓️',day:'📅',visit:'🕘',searchs:'🔎',search:'🔎',htabs:'🗂️',hwindow:'🪟',journeys:'🧭',journey:'🧭',downloads:'⬇️',download:'⬇️',shortcuts:'⌨️',shortcut:'⌨️',top_sites:'🏆',top_site:'🏆'};
 const icon=n=>n.k==='device'&&/^(phone|tablet)/.test(n.m||'')?'📱':n.k==='saved_group'?(/· open/.test(n.m||'')?'🟢':'⚪'):(ICON[n.k]||'•');
-let T=null;const OPEN=new Set();let SEL=null;let SCOPE=null;let FI=0;let HIT=null;let HQ=null;let CUR=null;let LIMIT=300;let OFF=0;S.order='tree';
+let T=null;const OPEN=new Set();let SEL=null;let SCOPE=null;let FI=0;let HIT=null;let HQ=null;let CUR=null;let LIMIT=300;let OFF=0;S.order='time';
 // The tree holds containers only; urls, histories and search hits come from the server.
 async function loadTree(){if(T)return T;$('#list').innerHTML='<div class=empty>Loading tree…</div>';const r=await api('/api/tree');const byId=new Map();
  const walk=(n,p,d)=>{n.p=p;n.d=d;byId.set(n.i,n);(n.c||[]).forEach(c=>walk(c,n,d+1))};r.roots.forEach(n=>walk(n,null,0));r.roots.forEach(n=>OPEN.add(n.i));T={roots:r.roots,byId,source:r.source};return T}
@@ -7942,7 +8117,7 @@ async function spaceView(){await loadTree();S.last=spaceView;const f=filt();cons
  CUR=null;if(find&&h&&h.order.length){FI=Math.min(FI,h.order.length-1);const [leaf,box]=h.order[FI];CUR=leaf;const b=T.byId.get(box);for(let x=b;x;x=x.p){OPEN.add(x.i);OPEN.delete(-1-x.i)}SEL=b;OFF=0}
  $('#mpos').textContent=f&&h?(find?(h.order.length?`${FI+1}/${h.total}`:'0/0'):`${h.total} urls`):'';
  const scope=SCOPE?` <button class=chip id=scopeX title="search the whole space again">within: ${esc(SCOPE.n)} ✕</button>`:'';
- $('#chips').innerHTML=(f&&h?`<span class=m>${h.total} urls match${find?' · Enter / ‹ › step through them':''}</span>`:`<span class=m>tree: profile → device → window → group · bookmarks · saved groups (🟢 open / ⚪ closed) · history · urls on the right · import ${esc(T.source||'')}</span>`)+scope;
+ $('#chips').innerHTML=(f&&h?`<span class=m>${h.total} urls match${find?' · Enter / ‹ › step through them':''}</span>`:`<span class=m>every url ever, last active first · the tree filters: device → Current / Archived → window → group · saved groups · bookmarks · history · other pages · newest capture ${esc(T.source||'')}</span>`)+scope;
  const sx=$('#scopeX');if(sx)sx.onclick=()=>{SCOPE=null;FI=0;spaceView()};
  const counts=h?h.counts:null;const filtering=f&&!find;const out=[];
  const render=n=>{if(filtering&&!counts[n.i])return;const kids=(n.c||[]).filter(c=>!filtering||counts[c.i]);
@@ -7957,19 +8132,20 @@ async function spaceView(){await loadTree();S.last=spaceView;const f=filt();cons
  await urlPanel();if(CUR&&SEL){const el=$('#list').querySelector(`[data-i="${SEL.i}"]`);if(el)el.scrollIntoView({block:'nearest'})}}
 function histHtml(list,f){return list.map(c=>`<div class="${c.m==='current'?'cur':''}">${day(c.t)} <a href="${esc(c.u)}" target=_blank rel=noopener>${mark(c.n||c.u,f)}</a>${c.m&&c.m!=='current'?` <span class=m>· ${esc(c.m)}</span>`:''}</div>`).join('')}
 function urlRow(x,f){return `<div class="url${x.i===CUR?' cur':''}" data-i=${x.i}><img class=fav loading=lazy alt="" src="/api/icon?${new URLSearchParams({profile:x.profile||'',url:x.u||''})}" onerror="this.style.visibility='hidden'"><button class=tgt data-u="${esc(x.u)}" data-p="${esc(x.profile||'')}" title="focus in Chrome if open, else open it in profile ${esc(x.profile||'')}">🎯</button>${icon(x)} <a href="${esc(x.u)}" target=_blank rel=noopener>${mark(x.n||x.u,f)}</a>${x.m?` <span class=m>${esc(x.m)}</span>`:''}${x.t?` <span class=m>${day(x.t)}</span>`:''}
-  <div class=u>${mark(x.u,f)}</div><div class=m>${esc(x.crumbs)}</div>
+  <div class=u>${mark(x.u,f)}</div><div class=m>${esc(x.crumbs)}${x.places>1?` · in ${x.places} places`:''}</div>
   ${x.navs>1?`<details class=hd data-h=${x.i}><summary class=m>history · ${x.navs} entries${x.rec?` · ${x.rec} recovered from History`:''}</summary><div class=hist></div></details>`:''}</div>`}
 async function urlPanel(){const f=filt();const node=SEL;
  const r=await api('/api/urls',{node:node?node.i:'',q:f,scope:SCOPE?SCOPE.i:'',order:S.order,offset:OFF,limit:LIMIT,focus:CUR??''});
  if(r.error){$('#detail').innerHTML='<div class=empty>'+esc(r.error)+'</div>';return}OFF=r.offset;
  const page=r.total>LIMIT?`<div class=pctl><span class=m>${r.offset+1}–${Math.min(r.offset+LIMIT,r.total)} of ${r.total}</span>${r.offset?'<button class=chip id=pgP>← previous</button>':''}${r.offset+LIMIT<r.total?'<button class=chip id=pgN>next →</button>':''}</div>`:'';
- const head=`<div class=phead><div class=m>${node?esc(pathOf(node.p)):''}</div><h2 style="font-size:15px;margin:2px 0">${node?icon(node)+' '+esc(node.n):'Whole space'} <span class=m>${r.total} urls${f?' matching “'+esc(f)+'”':''}</span></h2>
-  <div class=pctl><button class="chip${S.order==='tree'?' on':''}" data-o=tree>tree order</button><button class="chip${S.order==='time'?' on':''}" data-o=time>newest first</button><button class="chip${S.order==='host'?' on':''}" data-o=host>by hostname</button>
+ const head=`<div class=phead><div class=m>${node?esc(pathOf(node.p)):''}</div><h2 style="font-size:15px;margin:2px 0">${node?icon(node)+' '+esc(node.n):'All links'} <span class=m>${r.total} ${S.order==='time'?'links':'places'}${f?' matching “'+esc(f)+'”':''}</span></h2>
+  <div class=pctl><button class="chip${S.order==='time'?' on':''}" data-o=time title="each url once, by when it was last active: opened, switched to, or in front for 5 s">last active</button><button class="chip${S.order==='tree'?' on':''}" data-o=tree title="every place of every url, in tree order">tree order</button><button class="chip${S.order==='host'?' on':''}" data-o=host>by hostname</button>
   ${S.order==='host'?'<span class=m>hosts:</span><button class=chip id=hostO>open</button><button class=chip id=hostC>close</button>':''}<span class=m>histories:</span><button class=chip id=histO>show</button><button class=chip id=histC>hide</button>
   ${node&&node!==SCOPE?'<button class=chip id=scopeB title="limit the search to this node">🔍 search within this</button>':''}</div>${page}</div>`;
  let body;
  if(S.order==='host'){const total=new Map(r.hosts.map(([h,n])=>[h,n]));const groups=[];for(const x of r.rows){const g=groups.at(-1);if(g&&g.h===x.host)g.rows.push(x);else groups.push({h:x.host,rows:[x]})}
   body=groups.map(g=>`<details ${groups.length<=3||f?'open':''} class=hgrp><summary><b>${esc(g.h)}</b> <span class=m>${total.get(g.h)||g.rows.length}</span></summary>${g.rows.map(x=>urlRow(x,f)).join('')}</details>`).join('')}
+ else if(S.order==='time'){let d0=null;body=r.rows.map(x=>{const d=(x.t||'').slice(0,10);const h=d!==d0?`<div class=dayh>${d?esc(d)+' · '+new Date(d+'T12:00:00').toLocaleDateString(undefined,{weekday:'long'}):'no date'}</div>`:'';d0=d;return h+urlRow(x,f)}).join('')}
  else body=r.rows.map(x=>urlRow(x,f)).join('');
  $('#detail').innerHTML=head+(body||'<div class=empty>No urls here.</div>');
  $('#detail').querySelectorAll('[data-o]').forEach(b=>b.onclick=()=>{S.order=b.dataset.o;OFF=0;urlPanel()});

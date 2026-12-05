@@ -1,6 +1,9 @@
 # Acts
 
 - [ ] `act01` Lossless Chrome browser-state import in Rust #status/open
+  - [ ] `act52` Links-first navigation: all urls ever by day, tree as filter with Current/Archived, Raw data tab #status/open
+    - [ ] `act41` Raw model as url rows; tree and views are pivots with lifecycle (opened, closed, deleted) #status/open
+    - [ ] `act53` Virtual taxonomy nodes and facet filters over the same pages #status/open
   - [x] `act51` Read Session Buddy nxs.json.v1 backups (2017-2018) and files with byte order marks #status/closed
   - [x] `act50` Page buttons: snapshot Chrome now and scan for new Session Buddy backups #status/closed
   - [x] `act48` CLI: default space everywhere, import chrome or <file|dir> by content, advanced for tools #status/closed
@@ -10,7 +13,6 @@
     - [ ] `act49` Rewrite the history with git filter-repo before publishing #status/open
   - [ ] `act43` Check the user's own Tab Tracker (vaultmark) and Session Voyeur extensions as sources or helpers #status/open
   - [x] `act42` Back up and resync a space safely: XDG-style data/cache split inside the space #status/closed
-  - [ ] `act41` Raw model as url rows; tree and views are pivots with lifecycle (opened, closed, deleted) #status/open
   - [ ] `act40` Measure whether Android Chrome syncs all its tabs #status/open
   - [ ] `act39` Export consolidated windows and tab groups as an ownurls bookmarks folder #status/open
   - [x] `act38` Compress raw Chrome sources (History and other databases) like Session Buddy ones #status/closed
@@ -255,6 +257,7 @@
 ### act41
 - 2026-11-29T11:46:39+02 #actor/actor01 created title="Raw model as url rows; tree and views are pivots with lifecycle (opened, closed, deleted)"
 - 2026-11-29T11:46:39+02 #actor/actor01 moved parent="act01"
+- 2026-12-05T12:19:05+02 #actor/actor01 moved parent="act52"
 
 ### act42
 - 2026-11-29T11:58:40+02 #actor/actor01 created title="Back up and resync a space safely: XDG-style data/cache split inside the space"
@@ -302,6 +305,14 @@
 - 2026-12-01T19:49:13+02 #actor/actor01 moved parent="act01"
 - 2026-12-01T19:49:13+02 #actor/actor01 closed reason="Done: v1 sessions map to collections and snapshots; 6 real v1 files verify with matching counts; 42 tests pass."
 
+### act52
+- 2026-12-05T12:19:05+02 #actor/actor01 created title="Links-first navigation: all urls ever by day, tree as filter with Current/Archived, Raw data tab"
+- 2026-12-05T12:19:05+02 #actor/actor01 moved parent="act01"
+
+### act53
+- 2026-12-05T12:19:05+02 #actor/actor01 created title="Virtual taxonomy nodes and facet filters over the same pages"
+- 2026-12-05T12:19:05+02 #actor/actor01 moved parent="act52"
+
 ## Graph
 
 | Relation | From | To |
@@ -341,7 +352,6 @@
 | `contains` | `act01` | `act38` |
 | `contains` | `act01` | `act39` |
 | `contains` | `act01` | `act40` |
-| `contains` | `act01` | `act41` |
 | `contains` | `act01` | `act42` |
 | `contains` | `act01` | `act43` |
 | `contains` | `act01` | `act44` |
@@ -350,12 +360,15 @@
 | `contains` | `act01` | `act48` |
 | `contains` | `act01` | `act50` |
 | `contains` | `act01` | `act51` |
+| `contains` | `act01` | `act52` |
 | `contains` | `act17` | `act18` |
 | `contains` | `act17` | `act19` |
 | `contains` | `act17` | `act20` |
 | `contains` | `act17` | `act21` |
 | `contains` | `act38` | `act46` |
 | `contains` | `act44` | `act49` |
+| `contains` | `act52` | `act41` |
+| `contains` | `act52` | `act53` |
 
 ```mermaid
 flowchart LR
@@ -410,6 +423,8 @@ flowchart LR
   act49["act49 Rewrite the history with git filter-repo before publishing"]
   act50["act50 Page buttons: snapshot Chrome now and scan for new Session Buddy backups"]
   act51["act51 Read Session Buddy nxs.json.v1 backups (2017-2018) and files with byte order marks"]
+  act52["act52 Links-first navigation: all urls ever by day, tree as filter with Current/Archived, Raw data tab"]
+  act53["act53 Virtual taxonomy nodes and facet filters over the same pages"]
   act01 -->|contains| act02
   act01 -->|contains| act03
   act01 -->|contains| act04
@@ -445,7 +460,6 @@ flowchart LR
   act01 -->|contains| act38
   act01 -->|contains| act39
   act01 -->|contains| act40
-  act01 -->|contains| act41
   act01 -->|contains| act42
   act01 -->|contains| act43
   act01 -->|contains| act44
@@ -454,10 +468,13 @@ flowchart LR
   act01 -->|contains| act48
   act01 -->|contains| act50
   act01 -->|contains| act51
+  act01 -->|contains| act52
   act17 -->|contains| act18
   act17 -->|contains| act19
   act17 -->|contains| act20
   act17 -->|contains| act21
   act38 -->|contains| act46
   act44 -->|contains| act49
+  act52 -->|contains| act41
+  act52 -->|contains| act53
 ```

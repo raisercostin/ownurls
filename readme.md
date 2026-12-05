@@ -59,6 +59,19 @@ Paths work in both styles on Windows (`E:/x`, `E:\x`, Git Bash `/e/x`).
 **`ownurls` with no command serves the default space** on http://127.0.0.1:8765/. Started again
 while it runs, it opens the browser on the running one instead of failing.
 
+**The page:**
+- **Links** lists every url ever (the union of all captures), each once, **last active first** and
+  grouped by day.
+  - **Last active** is the latest of: the tab's navigation, when you last switched to it, and a visit
+    that stayed in front at least `active_seconds` (user config, default 5). Chrome counts foreground
+    time only while a tab is visible, so restored or background tabs don't look active.
+- **The tree** is your structure and a filter: selecting a node lists every url beneath it.
+  - Each device has **Current** (its newest capture) and **Archived** (pages from its earlier captures
+    that are no longer there), so a phone whose tabs Chrome dropped still shows them.
+  - **Other pages** holds what no other node does: deleted bookmarks, older closed tabs.
+- **Raw data** has **Snapshots** (every capture as it was) and **Captures** (the imports, with whether
+  the space owns them).
+
 **Buttons on the page:** **Snapshot Chrome** imports this user's Chrome (all profiles) into the
 space. **Scan Session Buddy** looks for backups in your Downloads folder (where Windows says it is,
 also when moved) and in every folder you imported backups from (remembered in the user config as
