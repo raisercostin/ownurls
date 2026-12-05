@@ -200,3 +200,51 @@ Rejected:
   archived pages where they belong.
 - **Removing Recently closed now:** it is Chrome's only source of exact close times. It moves to Internal,
   and can go once the close time is a property of each link (next step above).
+
+## Round 4 (user, 2026-12-05, verbatim)
+
+> each url should also show provenience in terms of at least one position in tree. so there might be a
+> main owner considered?
+>
+> also like in intellij/eclipse when you click on a url you want to see it where in tree was.
+>
+> unsolved is also the fact that we should probably show tabs in tree since a tab has multiple historical
+> urls based on navigation. so basically in current form we show tabs not urls? having feature above might
+> help on seeing how that stand. or maybe we should clarify "the journey" and the "history" from which is
+> part (like 3rd link in a history of 10 urls navigated in a tab)
+
+> i find it difficult to believe this 🎯📄 ownurls · raiser urls 2026-12-05 09:08 ... AMANTAWIN3 · this
+> computer as stored in Google Sync (last updated 2026-08-07) › Current › ... · in 540 places
+
+> and by the way places should not include duplicate identical data in multiple exports.
+
+> or maybe we should have two counters.
+
+Done:
+- **Last active is a property of the link:** History foreground time is stored as `a` and no longer
+  overwrites each place's own time. The row shows last active and, when it differs, "here <the place's
+  time>".
+- **Main place by meaning:**
+  0. saved tab groups and bookmarks (intentional structure);
+  1. this computer's open tab;
+  2. another device's open tab;
+  3. archived;
+  4. history, journeys and Session Buddy (snapshots, not structure);
+  5. Internal;
+  6. other pages.
+
+  The newest wins within a rank; a back/forward entry ranks after the tab that shows the page.
+- **Two counters:**
+  - **places**: distinct positions, keyed by url and the names of the path above it, so identical copies
+    of a place from different exports count once;
+  - **copies**: every occurrence.
+
+  Example: the ownurls page has 51 places and 540 copies.
+- **Synced device label:** shows the newer of Chrome's header date and the newest tab. The header said
+  2026-08-07 while that device's tabs held pages from 2026-12-05.
+
+Next:
+- **Show in tree** (IntelliJ "select in project view"): expand to the main place and step through the
+  other places with ‹ ›.
+- **Position in the tab:** "page 3 of 10 in tab X". Name the concepts in the UI: link, tab, position,
+  visit, journey.

@@ -6082,15 +6082,13 @@ fn active_from_visits(c: &Connection) -> Result<HashMap<String, String>> {
     Ok(rows.filter_map(|r| r.ok()).filter_map(|(u, t)| Some((u, crate::time::webkit_micros_to_iso(t)?))).collect())
 }
 
-/// Url nodes get the latest of their own time (navigation or last switched to) and their last
-/// active visit, so "last active" orders the Links list.
+/// Url nodes get `a`: the link's last active visit. It orders the Links list; each place keeps its
+/// own time `t` (when it was opened or switched to there).
 fn apply_active(v: &mut Value, active: &HashMap<String, String>) {
     if let (Some(k), Some(u)) = (v["k"].as_str(), v["u"].as_str()) {
         if crate::treeview::URL_KINDS.contains(&k) {
             if let Some(a) = active.get(u) {
-                if v["t"].as_str().is_none_or(|t| t < a.as_str()) {
-                    v["t"] = json!(a);
-                }
+                v["a"] = json!(a);
             }
         }
     }
@@ -6227,8 +6225,12 @@ pub fn full_tree(space: &Space, c: &Connection) -> Result<Value> {
             }
             let mut tags_now = std::collections::HashSet::new();
             for d in sync_devices(&pdir, chains.as_ref()) {
-                let meta = format!("{} · synced · {} windows · {} tabs · {}", d.device_type, d.windows.len(), count_tabs(&d.windows), d.modified.clone().unwrap_or_default().get(..16).unwrap_or("").replace('T', " "));
-                let name = if !host.is_empty() && d.name.eq_ignore_ascii_case(&host) { format!("{} · this computer as stored in Google Sync (last updated {})", d.name, d.modified.clone().unwrap_or_default().get(..10).unwrap_or("?")) } else { d.name.clone() };
+                // Chrome's device header date can stay old while its tabs keep syncing: use the newer
+                // of the header and the newest tab time.
+                let newest_tab = d.windows.iter().flat_map(|w| &w.tabs).flat_map(|t| &t.history).filter_map(|n| n.time.clone()).max();
+                let updated = d.modified.clone().into_iter().chain(newest_tab).max().unwrap_or_default();
+                let meta = format!("{} · synced · {} windows · {} tabs · updated {}", d.device_type, d.windows.len(), count_tabs(&d.windows), updated.get(..16).unwrap_or("").replace('T', " "));
+                let name = if !host.is_empty() && d.name.eq_ignore_ascii_case(&host) { format!("{} · this computer as stored in Google Sync (updated {})", d.name, updated.get(..10).unwrap_or("?")) } else { d.name.clone() };
                 let archived = archived_nodes(c, &format!("chrome-sync:{dir}:{}:%", d.tag), &d.windows)?;
                 tags_now.insert(d.tag.clone());
                 kids.push(device_node(name, meta, windows_nodes(&d.windows, |_| String::new()), archived));
@@ -7331,6 +7333,11 @@ pub struct Node {
     pub links_now: usize,
     /// Inside an Archived part: from earlier captures, no longer in the newest.
     pub archived: bool,
+    /// The link's last active visit (History foreground time), when later than any place's time.
+    pub a: Option<String>,
+    /// Identity of the path to this node (its ancestors' names): identical copies of the same place
+    /// from different exports share it, so they count as one place.
+    pub path: u64,
     /// Lowercase text searched: own name/url, plus history entries for urls.
     pub q: String,
     pub profile: usize,
@@ -7422,7 +7429,13 @@ impl Flat {
         let id = self.nodes.len();
         let archived = k == "archived" || parent.is_some_and(|p| self.nodes[p].archived);
         let one = usize::from(is_url(&k));
-        self.nodes.push(Node { k: k.clone(), n, u: s("u"), t: s("t"), m: s("m"), parent, end: 0, kids: Vec::new(), cnt: one, links: one, links_now: if archived { 0 } else { one }, archived, q, profile });
+        let path = parent.map(|p| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (self.nodes[p].path, &self.nodes[p].n).hash(&mut h);
+            h.finish()
+        });
+        self.nodes.push(Node { k: k.clone(), n, u: s("u"), t: s("t"), m: s("m"), parent, end: 0, kids: Vec::new(), cnt: one, links: one, links_now: if archived { 0 } else { one }, archived, a: s("a"), path: path.unwrap_or(0), q, profile });
         for c in v["c"].as_array().into_iter().flatten() {
             let cid = self.add(c, Some(id), profile);
             self.nodes[id].kids.push(cid);
@@ -7489,6 +7502,44 @@ impl Flat {
         json!({"total": hits.len(), "counts": counts.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(), "order": order})
     }
 
+    /// How strongly a place represents its link, lower first: 0 your structure (saved group,
+    /// bookmark), 1 an open tab on this computer, 2 an open tab elsewhere, 3 archived,
+    /// 4 history and journeys, 5 Chrome's internal lists, 6 other pages. A back/forward entry ranks
+    /// after the tab that shows the page.
+    fn rank(&self, i: usize) -> (u8, bool) {
+        let nav = self.nodes[i].k == "nav";
+        let (mut structure, mut current, mut local, mut internal, mut others) = (false, false, false, false, false);
+        let mut p = self.nodes[i].parent;
+        while let Some(x) = p {
+            let n = &self.nodes[x];
+            match n.k.as_str() {
+                // Saved tab groups and bookmarks are the user's intentional structure; Session Buddy
+                // collections are snapshots (user, 2026-12-05), ranked with history.
+                "saved_group" | "saved_groups" | "bookmarks" | "folder" => structure = true,
+                "current" => current = true,
+                "device" if current => local = n.n.starts_with("This computer"),
+                "internal" => internal = true,
+                "others" => others = true,
+                _ => {}
+            }
+            p = n.parent;
+        }
+        let r = if others {
+            6
+        } else if internal {
+            5
+        } else if self.nodes[i].archived {
+            3
+        } else if structure {
+            0
+        } else if current {
+            if local { 1 } else { 2 }
+        } else {
+            4
+        };
+        (r, nav)
+    }
+
     fn host(u: &str) -> String {
         u.split('/').nth(2).unwrap_or("(no host)").to_string()
     }
@@ -7530,14 +7581,37 @@ impl Flat {
         if !archived {
             list.retain(|&i| !self.nodes[i].archived);
         }
-        // Last active first lists each url once (its most recent place), with the number of places.
+        // Last active first lists each link once, at its main place (see `rank`), with the number of
+        // distinct places: identical copies of a place from different exports count once.
         let mut places: HashMap<&str, usize> = HashMap::new();
+        let mut copies: HashMap<&str, usize> = HashMap::new();
+        let mut active: HashMap<&str, &str> = HashMap::new();
         if order == "time" {
+            let url = |i: usize| self.nodes[i].u.as_deref().unwrap_or("");
+            let mut distinct = std::collections::HashSet::new();
+            let mut best: HashMap<&str, usize> = HashMap::new();
             for &i in &list {
-                *places.entry(self.nodes[i].u.as_deref().unwrap_or("")).or_default() += 1;
+                let (u, n) = (url(i), &self.nodes[i]);
+                *copies.entry(u).or_default() += 1;
+                if distinct.insert((u, n.path)) {
+                    *places.entry(u).or_default() += 1;
+                }
+                for t in [n.t.as_deref(), n.a.as_deref()].into_iter().flatten() {
+                    let e = active.entry(u).or_insert(t);
+                    if t > *e {
+                        *e = t;
+                    }
+                }
+                let key = |j: usize| (self.rank(j), std::cmp::Reverse(self.nodes[j].t.clone()), j);
+                match best.get(u) {
+                    Some(&b) if key(b) <= key(i) => {}
+                    _ => {
+                        best.insert(u, i);
+                    }
+                }
             }
-            let mut once = std::collections::HashSet::new();
-            list.retain(|&i| once.insert(self.nodes[i].u.as_deref().unwrap_or("")));
+            list = best.into_values().collect();
+            list.sort_by(|&x, &y| active.get(url(y)).cmp(&active.get(url(x))).then(x.cmp(&y)));
         }
         let mut hosts: Vec<(String, usize)> = Vec::new();
         if order == "host" {
@@ -7558,9 +7632,12 @@ impl Flat {
                 let n = &self.nodes[i];
                 let navs = n.kids.len();
                 let rec = n.kids.iter().filter(|&&c| self.nodes[c].m.as_deref() == Some("from History")).count();
-                json!({"i": i, "k": n.k, "n": n.n, "u": n.u, "t": n.t, "m": n.m, "crumbs": self.crumbs(i, node), "navs": navs, "rec": rec,
+                let u = n.u.as_deref().unwrap_or("");
+                // Last active orders and labels the row; `pt` is this place's own time.
+                let t = active.get(u).map(|s| s.to_string()).or(n.t.clone());
+                json!({"i": i, "k": n.k, "n": n.n, "u": n.u, "t": t, "pt": n.t, "m": n.m, "crumbs": self.crumbs(i, node), "navs": navs, "rec": rec,
                        "profile": self.profiles.get(n.profile), "host": Self::host(n.u.as_deref().unwrap_or("")),
-                       "places": places.get(n.u.as_deref().unwrap_or("")).copied().unwrap_or(1)})
+                       "places": places.get(u).copied().unwrap_or(1), "copies": copies.get(u).copied().unwrap_or(1)})
             })
             .collect();
         json!({"total": list.len(), "offset": offset, "rows": rows, "hosts": hosts})
@@ -7605,6 +7682,26 @@ mod tests {
         assert_eq!(f.nav(a).as_array().unwrap().len(), 2);
         let p = f.urls(None, "", None, "tree", 0, 1, Some(a + 3), true);
         assert_eq!(p["offset"], 1, "focus selects the page that holds the url");
+    }
+
+    #[test]
+    fn the_main_place_is_chosen_by_meaning_and_identical_copies_count_once() {
+        let tree = json!({"roots": [{"k": "profile", "n": "P", "c": [
+            {"k": "device", "n": "Phone copy of this computer", "c": [{"k": "current", "n": "Current", "c": [{"k": "tab", "n": "x stale", "u": "https://x.example/", "t": "2026-08-07T00:00:00Z", "a": "2026-12-05T09:00:00Z"}]}]},
+            {"k": "device", "n": "This computer · HOST", "c": [{"k": "current", "n": "Current", "c": [{"k": "tab", "n": "x here", "u": "https://x.example/", "t": "2026-12-01T00:00:00Z", "a": "2026-12-05T09:00:00Z"}]}]},
+            {"k": "collections", "n": "Saved collections", "c": [
+                {"k": "collection", "n": "Reading", "c": [{"k": "tab", "n": "y v1", "u": "https://y.example/", "t": "2026-01-01T00:00:00Z"}]},
+                {"k": "collection", "n": "Reading", "c": [{"k": "tab", "n": "y v2", "u": "https://y.example/", "t": "2026-02-01T00:00:00Z"},
+                                                         {"k": "tab", "n": "x in a collection", "u": "https://x.example/", "t": "2026-12-04T00:00:00Z"}]}]}]}]});
+        let f = Flat::from_tree(&tree);
+        let r = f.urls(None, "", None, "time", 0, 10, None, true);
+        let rows = r["rows"].as_array().unwrap();
+        assert_eq!(rows[0]["n"], "x here", "this computer's open tab, not the stale copy, although both carry the same last active");
+        assert_eq!((rows[0]["t"].as_str(), rows[0]["pt"].as_str()), (Some("2026-12-05T09:00:00Z"), Some("2026-12-01T00:00:00Z")), "row time = last active; pt = the place's own time");
+        assert_eq!(rows[1]["n"], "y v2", "newest copy within the same rank");
+        assert_eq!(rows[1]["places"], 1, "the same collection from two exports is one place");
+        assert_eq!(rows[1]["copies"], 2, "and two copies");
+        assert_eq!(rows[0]["places"], 3);
     }
 
     #[test]
@@ -8309,7 +8406,7 @@ async function spaceView(){await loadTree();S.last=spaceView;const f=filt();cons
  await urlPanel();if(CUR&&SEL){const el=$('#list').querySelector(`[data-i="${SEL.i}"]`);if(el)el.scrollIntoView({block:'nearest'})}}
 function histHtml(list,f){return list.map(c=>`<div class="${c.m==='current'?'cur':''}">${day(c.t)} <a href="${esc(c.u)}" target=_blank rel=noopener>${mark(c.n||c.u,f)}</a>${c.m&&c.m!=='current'?` <span class=m>· ${esc(c.m)}</span>`:''}</div>`).join('')}
 function urlRow(x,f){return `<div class="url${x.i===CUR?' cur':''}" data-i=${x.i}><img class=fav loading=lazy alt="" src="/api/icon?${new URLSearchParams({profile:x.profile||'',url:x.u||''})}" onerror="this.style.visibility='hidden'"><button class=tgt data-u="${esc(x.u)}" data-p="${esc(x.profile||'')}" title="focus in Chrome if open, else open it in profile ${esc(x.profile||'')}">🎯</button>${icon(x)} <a href="${esc(x.u)}" target=_blank rel=noopener>${mark(x.n||x.u,f)}</a>${x.m?` <span class=m>${esc(x.m)}</span>`:''}${x.t?` <span class=m>${day(x.t)}</span>`:''}
-  <div class=u>${mark(x.u,f)}</div><div class=m>${esc(x.crumbs)}${x.places>1?` · in ${x.places} places`:''}</div>
+  <div class=u>${mark(x.u,f)}</div><div class=m>${esc(x.crumbs)}${x.pt&&x.pt!==x.t?` · here ${day(x.pt)}`:''}${x.places>1?` · in ${x.places} places`:''}${(x.copies||1)>(x.places||1)?` · ${x.copies} copies`:''}</div>
   ${x.navs>1?`<details class=hd data-h=${x.i}><summary class=m>history · ${x.navs} entries${x.rec?` · ${x.rec} recovered from History`:''}</summary><div class=hist></div></details>`:''}</div>`}
 async function urlPanel(){const f=filt();const node=SEL;
  const r=await api('/api/urls',{node:node?node.i:'',q:f,scope:SCOPE?SCOPE.i:'',order:S.order,offset:OFF,limit:LIMIT,focus:CUR??'',archived:ARCH?1:0});
